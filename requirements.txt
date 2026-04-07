@@ -1,0 +1,7 @@
+cython
+transformers==4.34.1
+scipy==1.15.3
+shapely
+timm==1.0.25
+h5py
+scikit-image

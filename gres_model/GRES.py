@@ -76,14 +76,20 @@ class GRES(nn.Module):
         sem_seg_head = build_sem_seg_head(cfg, backbone.output_shape())
 
         text_encoder = BertModel.from_pretrained(cfg.REFERRING.BERT_TYPE)
-        text_encoder.pooler = None
+        for param in text_encoder.pooler.parameters():
+            param.requires_grad = False
 
         # loss weights
         class_weight = cfg.MODEL.MASK_FORMER.CLASS_WEIGHT
         dice_weight = cfg.MODEL.MASK_FORMER.DICE_WEIGHT
         mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
 
-        weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight}
+        weight_dict = {
+            "loss_ce": class_weight,
+            "loss_mask": mask_weight,
+            "loss_dice": dice_weight,
+            "loss_refer_mask": mask_weight,
+        }
 
         losses = ["masks"]
 
@@ -132,13 +138,15 @@ class GRES(nn.Module):
         lang_mask = [x['lang_mask'].to(self.device) for x in batched_inputs]
         lang_mask = torch.cat(lang_mask, dim=0)
 
-        lang_feat = self.text_encoder(lang_emb, attention_mask=lang_mask)[0] # B, Nl, 768
+        lang_outputs = self.text_encoder(lang_emb, attention_mask=lang_mask, return_dict=True)
+        lang_feat = lang_outputs.last_hidden_state  # B, Nl, 768
+        sentence_feature = lang_outputs.pooler_output  # B, 768
 
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask)
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask, sentence_feature)
 
         if self.training:
             targets = self.prepare_targets(batched_inputs, images)

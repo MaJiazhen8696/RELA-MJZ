@@ -316,9 +316,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         )
         
         self.lang_proj = Linear(768, hidden_dim, False)
-        self.lang_norm = nn.LayerNorm(hidden_dim)
-        self.rla_lang_proj = Linear(hidden_dim, hidden_dim, False)
-        self.rla_lang_proj.weight.requires_grad = False
         self.lang_weight = nn.parameter.Parameter(data=torch.as_tensor(0.))
         self.RLA_lang_att = CrossAttentionLayer(
                     d_model=hidden_dim,
@@ -326,12 +323,12 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                     dropout=0.0,
                     normalize_before=pre_norm,
                 )
-        self.grounding_query_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.grounding_visual_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.grounding_token_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.grounding_gate = MLP(hidden_dim * 3, hidden_dim, 1, 2)
-        self.grounding_prior_scale = nn.Parameter(torch.full((1,), 1e-4))
-        self.grounding_gate_scale = nn.Parameter(torch.full((1,), 1e-4), requires_grad=False)
+        # self.grounding_query_proj = nn.Linear(hidden_dim, hidden_dim)
+        # self.grounding_visual_proj = nn.Linear(hidden_dim, hidden_dim)
+        # self.grounding_token_proj = nn.Linear(hidden_dim, hidden_dim)
+        # self.grounding_gate = MLP(hidden_dim * 3, hidden_dim, 1, 2)
+        # self.grounding_prior_scale = nn.Parameter(torch.full((1,), 1e-4))
+        # self.grounding_gate_scale = nn.Parameter(torch.full((1,), 1e-4), requires_grad=False)
 
         self.num_feature_levels = 3
         self.level_embed = nn.Embedding(self.num_feature_levels, hidden_dim)
@@ -342,8 +339,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 weight_init.c2_xavier_fill(self.input_proj[-1])
             else:
                 self.input_proj.append(nn.Sequential())
-        nn.init.xavier_uniform_(self.lang_proj.weight)
-        nn.init.zeros_(self.rla_lang_proj.weight)
+        # Start language injection from a no-op state so the decoder does not
+        # absorb random projected language features at the beginning of training.
+        nn.init.zeros_(self.lang_proj.weight)
 
         # output FFNs
         if self.mask_classification:
@@ -371,9 +369,8 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask=None, sentence_feature=None):
+    def forward(self, x, mask_features, lang_feat, lang_mask, sentence_feature):
         # x is a list of multi-scale feature
-        assert len(x) == self.num_feature_levels
         src = []
         pos = []
         size_list = []
@@ -393,14 +390,12 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         query_embed = self.query_embed.weight.unsqueeze(1).repeat(1, bs, 1)
         output = self.query_feat.weight.unsqueeze(1).repeat(1, bs, 1)
         lang_tokens = lang_feat.permute(0, 2, 1)
-        lang_tokens = self.lang_norm(self.lang_proj(lang_tokens))
-        sentence_feature = self.lang_norm(self.lang_proj(sentence_feature))
-        if lang_mask is not None and lang_mask.dim() == 3:
-            lang_mask = lang_mask.squeeze(-1)
+        lang_tokens = self.lang_proj(lang_tokens)
+        sentence_feature = self.lang_proj(sentence_feature)
+        lang_mask = lang_mask.squeeze(-1)
         lang_key_padding_mask = ~lang_mask.bool()
-        token_padding_mask = lang_key_padding_mask
 
-        output, query_token_align, token_features = self.query_initializer(
+        output, query_token_align, token_features, query_null_align = self.query_initializer(
             output,
             query_embed,
             lang_tokens,
@@ -461,18 +456,18 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             'pred_logits': predictions_class[-1],
             'pred_masks': tgt_mask,
             'all_masks': outputs_mask,
-            'nt_label': nt_label
+            'nt_label': nt_label,
         }
-        refer_outputs = self.forward_refer_heads(
-            output,
-            mask_features,
-            token_features,
-            all_mask=outputs_mask,
-            nt_label=nt_label,
-            token_padding_mask=token_padding_mask,
-            query_token_align=query_token_align,
-        )
-        out.update(refer_outputs)
+        # refer_outputs = self.forward_refer_heads(
+        #     output,
+        #     mask_features,
+        #     token_features,
+        #     all_mask=outputs_mask,
+        #     nt_label=nt_label,
+        #     token_padding_mask=lang_key_padding_mask,
+        #     query_token_align=query_token_align,
+        # )
+        # out.update(refer_outputs)
         return out
 
     def _masked_pool_features(self, all_mask, mask_features):

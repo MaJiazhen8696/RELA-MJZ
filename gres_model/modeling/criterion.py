@@ -48,14 +48,14 @@ class ReferringCriterion(nn.Module):
         src_masks = outputs["pred_masks"]
         src_minimap = outputs["pred_logits"].permute(0,2,1)
         src_nt_label = outputs["nt_label"]
-        refer_fused_mask = outputs.get("refer_fused_mask")
+        # refer_fused_mask = outputs.get("refer_fused_mask")
 
         masks = [t["gt_mask_merged"] for t in targets]
         target_masks, valid = nested_tensor_from_tensor_list(masks).decompose()
         target_masks = target_masks.to(src_masks)
 
         target_nts = torch.stack([t["empty"] for t in targets])
-        non_empty_mask = ~target_nts.bool()
+        # non_empty_mask = ~target_nts.bool()
 
         h, w = target_masks.shape[-2:]
         src_masks = F.interpolate(src_masks, (h, w), mode='bilinear', align_corners=False)
@@ -73,15 +73,15 @@ class ReferringCriterion(nn.Module):
         losses = {
             "loss_mask": loss_mask,
         }
-        if refer_fused_mask is not None:
-            refer_fused_mask = F.interpolate(refer_fused_mask, (h, w), mode='bilinear', align_corners=False)
-            refer_fused_mask = self._single_channel_mask_to_logits(refer_fused_mask)
-            losses["loss_refer_mask"] = self._masked_ce_loss(
-                refer_fused_mask,
-                target_mask_labels,
-                weight,
-                non_empty_mask,
-            )
+        # if refer_fused_mask is not None:
+        #     refer_fused_mask = F.interpolate(refer_fused_mask, (h, w), mode='bilinear', align_corners=False)
+        #     refer_fused_mask = self._single_channel_mask_to_logits(refer_fused_mask)
+        #     losses["loss_refer_mask"] = self._masked_ce_loss(
+        #         refer_fused_mask,
+        #         target_mask_labels,
+        #         weight,
+        #         non_empty_mask,
+        #     )
 
         del src_masks
         del target_masks

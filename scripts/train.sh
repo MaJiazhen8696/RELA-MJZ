@@ -13,4 +13,4 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 python train_net.py \
     --config-file configs/referring_swin_tiny.yaml \
     --num-gpus 4 --dist-url auto \
     MODEL.WEIGHTS pretrained/swin_tiny_patch4_window7_224.pkl \
-    OUTPUT_DIR results/V2
+    OUTPUT_DIR results/V1

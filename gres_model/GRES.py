@@ -88,7 +88,7 @@ class GRES(nn.Module):
             "loss_ce": class_weight,
             "loss_mask": mask_weight,
             "loss_dice": dice_weight,
-            "loss_refer_mask": mask_weight,
+            # "loss_refer_mask": mask_weight * 0.1,
         }
 
         losses = ["masks"]

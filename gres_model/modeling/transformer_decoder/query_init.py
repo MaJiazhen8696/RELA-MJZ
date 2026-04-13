@@ -1,78 +1,39 @@
-from typing import Optional, Tuple
-
 import torch
-from torch import Tensor, nn
+from torch import nn
 
 
 class TokenConditionedQueryInitializer(nn.Module):
     def __init__(self, hidden_dim: int, nheads: int):
         super().__init__()
+        self.null_token = nn.Parameter(torch.zeros(1, 1, hidden_dim))
         self.cross_attn = nn.MultiheadAttention(hidden_dim, nheads, dropout=0.0)
         self.norm1 = nn.LayerNorm(hidden_dim)
-        self.norm2 = nn.LayerNorm(hidden_dim)
-        self.ffn = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
-        self.delta_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.gamma1 = nn.Parameter(1e-4 * torch.ones(hidden_dim))
-        self.gamma2 = nn.Parameter(1e-4 * torch.ones(hidden_dim))
 
         self._reset_parameters()
 
     def _reset_parameters(self):
+        nn.init.zeros_(self.null_token)
         for p in self.cross_attn.parameters():
             if p.dim() > 1:
                 nn.init.xavier_uniform_(p)
             else:
                 nn.init.zeros_(p)
 
-        for layer in self.ffn:
-            if isinstance(layer, nn.Linear):
-                nn.init.xavier_uniform_(layer.weight)
-                nn.init.zeros_(layer.bias)
-
-        nn.init.xavier_uniform_(self.delta_proj.weight)
-        nn.init.zeros_(self.delta_proj.bias)
-
-    def _build_language_memory(
-        self,
-        lang_tokens: Tensor,
-        lang_key_padding_mask: Optional[Tensor] = None,
-        sentence_feature: Optional[Tensor] = None,
-    ) -> Tuple[Tensor, Optional[Tensor], Tensor]:
-        if sentence_feature is not None:
-            sentence_token = sentence_feature.unsqueeze(1)
-        elif lang_key_padding_mask is None:
-            sentence_token = lang_tokens.mean(dim=1, keepdim=True)
-        else:
-            valid_mask = (~lang_key_padding_mask).unsqueeze(-1).type_as(lang_tokens)
-            valid_count = valid_mask.sum(dim=1, keepdim=True).clamp_min(1.0)
-            sentence_token = (lang_tokens * valid_mask).sum(dim=1, keepdim=True) / valid_count
-
-        if lang_key_padding_mask is None:
-            memory_tokens = torch.cat([sentence_token, lang_tokens], dim=1).transpose(0, 1)
-            return memory_tokens, None, lang_tokens
-
-        sentence_mask = torch.zeros(
-            (lang_key_padding_mask.shape[0], 1),
+    def _build_language_memory(self, lang_tokens, lang_key_padding_mask, sentence_feature):
+        batch_size = lang_tokens.shape[0]
+        sentence_token = sentence_feature.unsqueeze(1)
+        null_token = self.null_token.expand(batch_size, -1, -1)
+        special_token_mask = torch.zeros(
+            (batch_size, 2),
             dtype=torch.bool,
-            device=lang_key_padding_mask.device,
+            device=lang_tokens.device,
         )
-        lang_memory = torch.cat([sentence_token, lang_tokens], dim=1)
-        memory_padding_mask = torch.cat([sentence_mask, lang_key_padding_mask], dim=1)
-        return lang_memory.transpose(0, 1), memory_padding_mask, lang_tokens
+        lang_memory = torch.cat([sentence_token, null_token, lang_tokens], dim=1)
+        memory_padding_mask = torch.cat([special_token_mask, lang_key_padding_mask], dim=1)
+        return lang_memory.transpose(0, 1), memory_padding_mask, lang_tokens, lang_key_padding_mask
 
-    def forward(
-        self,
-        query_content: Tensor,
-        query_pos: Tensor,
-        lang_tokens: Tensor,
-        lang_key_padding_mask: Optional[Tensor] = None,
-        sentence_feature: Optional[Tensor] = None,
-    ) -> Tuple[Tensor, Tensor, Tensor]:
-        lang_memory, lang_key_padding_mask, token_features = self._build_language_memory(
+    def forward(self, query_content, query_pos, lang_tokens, lang_key_padding_mask, sentence_feature):
+        lang_memory, memory_padding_mask, token_features, token_padding_mask = self._build_language_memory(
             lang_tokens,
             lang_key_padding_mask=lang_key_padding_mask,
             sentence_feature=sentence_feature,
@@ -81,13 +42,13 @@ class TokenConditionedQueryInitializer(nn.Module):
             query=self.norm1(query_content) + query_pos,
             key=lang_memory,
             value=lang_memory,
-            key_padding_mask=lang_key_padding_mask,
+            key_padding_mask=memory_padding_mask,
             need_weights=True,
         )
-        token_align = attn_weights[..., 1:]
+        null_align = attn_weights[..., 1]
+        token_align = attn_weights[..., 2:]
+        token_align = token_align.masked_fill(token_padding_mask.unsqueeze(1), 0.0)
         token_align = token_align / token_align.sum(dim=-1, keepdim=True).clamp_min(1e-6)
 
-        fused_query = query_content + attended_tokens * self.gamma1.view(1, 1, -1)
-        delta_query = self.delta_proj(self.ffn(self.norm2(fused_query)))
-        updated_query = fused_query + delta_query * self.gamma2.view(1, 1, -1)
-        return updated_query, token_align, token_features
+        fused_query = query_content + attended_tokens
+        return fused_query, token_align, token_features, null_align

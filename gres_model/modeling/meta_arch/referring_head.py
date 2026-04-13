@@ -107,10 +107,10 @@ class ReferringHead(nn.Module):
             ),
         }
 
-    def forward(self, features, lang_feat, lang_mask, sentence_feature=None):
+    def forward(self, features, lang_feat, lang_mask, sentence_feature):
         return self.layers(features, lang_feat, lang_mask, sentence_feature)
 
-    def layers(self, features, lang_feat, lang_mask, sentence_feature=None):
+    def layers(self, features, lang_feat, lang_mask, sentence_feature):
         mask_features, _, multi_scale_features = self.pixel_decoder.forward_features(features)
         if self.transformer_in_feature == "multi_scale_pixel_decoder":
             predictions = self.predictor(

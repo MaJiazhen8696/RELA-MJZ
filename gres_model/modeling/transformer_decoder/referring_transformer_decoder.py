@@ -1,4 +1,3 @@
-import logging
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
@@ -29,29 +28,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
     _version = 2
 
-    def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-    ):
-        version = local_metadata.get("version", None)
-        if version is None or version < 2:
-            # Do not warn if train from scratch
-            scratch = True
-            logger = logging.getLogger(__name__)
-            for k in list(state_dict.keys()):
-                newk = k
-                if "static_query" in k:
-                    newk = k.replace("static_query", "query_feat")
-                if newk != k:
-                    state_dict[newk] = state_dict[k]
-                    del state_dict[k]
-                    scratch = False
-
-            if not scratch:
-                logger.warning(
-                    f"Weight format of {self.__class__.__name__} have changed! "
-                    "Please upgrade your models. Applying automatic conversion now ..."
-                )
-
     @configurable
     def __init__(
         self,
@@ -63,11 +39,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         num_queries: int,
         nheads: int,
         dim_feedforward: int,
-        dec_layers: int,
         pre_norm: bool,
         mask_dim: int,
         enforce_input_project: bool,
-        rla_weight: float = 0.1,
     ):
         super().__init__()
 
@@ -80,56 +54,80 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         
         # define Transformer decoder here
         self.num_heads = nheads
-        self.num_layers = dec_layers
-        self.RLA_vision = nn.ModuleList()
-        self.RIA_layers = nn.ModuleList()
-        self.rla_weight = rla_weight
-        self.transformer_ffn_layers = nn.ModuleList()
+        self.num_decoder_rounds = 3
+        self.num_feature_levels = 3
+        self.query_self_attn_layers = nn.ModuleList()
+        self.visual_cross_attn_layers = nn.ModuleList()
+        self.ffn_layers = nn.ModuleList()
 
-        for _ in range(self.num_layers):
-            self.RLA_vision.append(
-                SelfAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
+        for _ in range(self.num_decoder_rounds):
+            self.query_self_attn_layers.append(
+                nn.ModuleList(
+                    [
+                        SelfAttentionLayer(
+                            d_model=hidden_dim,
+                            nhead=nheads,
+                            dropout=0.0,
+                            normalize_before=pre_norm,
+                        )
+                        for _ in range(self.num_feature_levels)
+                    ]
                 )
             )
 
-            self.RIA_layers.append(
-                CrossAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
+            self.visual_cross_attn_layers.append(
+                nn.ModuleList(
+                    [
+                        CrossAttentionLayer(
+                            d_model=hidden_dim,
+                            nhead=nheads,
+                            dropout=0.0,
+                            normalize_before=pre_norm,
+                        )
+                        for _ in range(self.num_feature_levels)
+                    ]
                 )
             )
 
-            self.transformer_ffn_layers.append(
-                FFNLayer(
-                    d_model=hidden_dim,
-                    dim_feedforward=dim_feedforward,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
+            self.ffn_layers.append(
+                nn.ModuleList(
+                    [
+                        FFNLayer(
+                            d_model=hidden_dim,
+                            dim_feedforward=dim_feedforward,
+                            dropout=0.0,
+                            normalize_before=pre_norm,
+                        )
+                        for _ in range(self.num_feature_levels)
+                    ]
                 )
             )
 
         self.decoder_norm = nn.LayerNorm(hidden_dim)
 
         self.num_queries = num_queries
-        self.query_feat = nn.Embedding(num_queries, hidden_dim)
-        self.query_embed = nn.Embedding(num_queries, hidden_dim)
+        self.query_content = nn.Embedding(num_queries, hidden_dim)
+        self.query_pos = nn.Embedding(num_queries, hidden_dim)
         
         self.lang_proj = Linear(768, hidden_dim, False)
-        self.lang_weight = nn.parameter.Parameter(data=torch.as_tensor(0.))
-        self.RLA_lang_att = CrossAttentionLayer(
+        self.initial_query_lang_att = CrossAttentionLayer(
                     d_model=hidden_dim,
                     nhead=nheads,
                     dropout=0.0,
                     normalize_before=pre_norm,
                 )
+        self.early_query_lang_att_layers = nn.ModuleList(
+            [
+                CrossAttentionLayer(
+                    d_model=hidden_dim,
+                    nhead=nheads,
+                    dropout=0.0,
+                    normalize_before=pre_norm,
+                )
+                for _ in range(2)
+            ]
+        )
 
-        self.num_feature_levels = 3
         self.level_embed = nn.Embedding(self.num_feature_levels, hidden_dim)
         self.input_proj = nn.ModuleList()
         for _ in range(self.num_feature_levels):
@@ -138,9 +136,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 weight_init.c2_xavier_fill(self.input_proj[-1])
             else:
                 self.input_proj.append(nn.Sequential())
-        nn.init.zeros_(self.lang_proj.weight)
+        nn.init.xavier_uniform_(self.lang_proj.weight)
 
-        # output FFNs
+        # prediction heads
         if self.mask_classification:
             self.minimap_embed = nn.Linear(hidden_dim, num_classes + 1)
         self.nt_embed = MLP(hidden_dim, hidden_dim, 2, 2) # nn.Linear(hidden_dim, num_classes + 1)
@@ -157,8 +155,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["num_queries"] = cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES
         ret["nheads"] = cfg.MODEL.MASK_FORMER.NHEADS
         ret["dim_feedforward"] = cfg.MODEL.MASK_FORMER.DIM_FEEDFORWARD
-        assert cfg.MODEL.MASK_FORMER.DEC_LAYERS >= 1
-        ret["dec_layers"] = cfg.MODEL.MASK_FORMER.DEC_LAYERS - 1
         ret["pre_norm"] = cfg.MODEL.MASK_FORMER.PRE_NORM
         ret["enforce_input_project"] = cfg.MODEL.MASK_FORMER.ENFORCE_INPUT_PROJ
 
@@ -166,14 +162,10 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, mask = None):
-        # x is a list of multi-scale feature
-        assert len(x) == self.num_feature_levels
+    def forward(self, x, mask_features, lang_feat, lang_mask):
         src = []
         pos = []
         size_list = []
-
-        del mask
 
         for i in range(self.num_feature_levels):
             size_list.append(x[i].shape[-2:])
@@ -187,58 +179,67 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         _, bs, _ = src[0].shape
 
         # QxNxC
-        query_embed = self.query_embed.weight.unsqueeze(1).repeat(1, bs, 1)
-        output = self.query_feat.weight.unsqueeze(1).repeat(1, bs, 1)
+        query_pos = self.query_pos.weight.unsqueeze(1).repeat(1, bs, 1)
+        query_content = self.query_content.weight.unsqueeze(1).repeat(1, bs, 1)
+
+        # Inject language prior before the first mask-guided prediction.
+        lang_padding_mask = ~lang_mask.squeeze(-1).bool()
+        lang_memory = self.lang_proj(lang_feat.permute(2, 0, 1))
+        query_content = self.initial_query_lang_att(
+            query_content,
+            lang_memory,
+            memory_key_padding_mask=lang_padding_mask,
+            query_pos=query_pos,
+        )
 
         predictions_class = []
         predictions_mask = []
 
-        # prediction heads on learnable query features
+        # prediction heads on language-conditioned query features
         outputs_minimap, outputs_mask, attn_mask, tgt_mask, nt_label = self.forward_prediction_heads(
-            output, mask_features, attn_mask_target_size=size_list[0])
+            query_content, mask_features, attn_mask_target_size=size_list[0])
         predictions_class.append(outputs_minimap)
         predictions_mask.append(outputs_mask)
 
         # ReLA is applied multiple times for perfromance
-        for i in range(self.num_layers):
-            level_index = i % self.num_feature_levels
-            attn_mask[torch.where(attn_mask.sum(-1) == attn_mask.shape[-1])] = False
+        for decoder_round in range(self.num_decoder_rounds):
+            for level_index in range(self.num_feature_levels):
+                next_level_index = (level_index + 1) % self.num_feature_levels
+                attn_mask[torch.where(attn_mask.sum(-1) == attn_mask.shape[-1])] = False
 
-            # cross-attention of regions and vision features
-            output = self.RIA_layers[i](
-                output, src[level_index],
-                memory_mask=attn_mask,
-                memory_key_padding_mask=None,
-                pos=pos[level_index], query_pos=query_embed
-            )
+                # cross-attention of regions and vision features
+                query_content = self.visual_cross_attn_layers[decoder_round][level_index](
+                    query_content, src[level_index],
+                    memory_mask=attn_mask,
+                    memory_key_padding_mask=None,
+                    pos=pos[level_index], query_pos=query_pos
+                )
 
-            if i == 0:
-                # For the first layer, apply full RLA
-                # Later, apply region attention only for memory saving
-                lang_feat_att = lang_feat.permute(0,2,1)
-                lang_feat_att = self.lang_proj(lang_feat_att)
-                lang_feat_att = self.RLA_lang_att(output, lang_feat_att.permute(1,0,2)) * F.sigmoid(self.lang_weight)
-                output = output + lang_feat_att * self.rla_weight
+                if decoder_round == 0 and level_index < 2:
+                    query_content = self.early_query_lang_att_layers[level_index](
+                        query_content,
+                        lang_memory,
+                        memory_key_padding_mask=lang_padding_mask,
+                        query_pos=query_pos,
+                    )
 
-            # query -> vision -> language 
+                # RLA vision attention
+                # self attention itself has a skip connection
+                query_content = self.query_self_attn_layers[decoder_round][level_index](
+                    query_content, tgt_mask=None,
+                    tgt_key_padding_mask=None,
+                    query_pos=query_pos
+                )
 
-            # RLA vision attention
-            # self attention itself has a skip connection
-            output = self.RLA_vision[i](
-                output, tgt_mask=None,
-                tgt_key_padding_mask=None,
-                query_pos=query_embed
-            )
+                # Postprocessing
+                query_content = self.ffn_layers[decoder_round][level_index](query_content)
 
-            # Postprocessing
-            output = self.transformer_ffn_layers[i](output)
+                outputs_minimap, outputs_mask, attn_mask, tgt_mask, nt_label = self.forward_prediction_heads(
+                    query_content, mask_features, attn_mask_target_size=size_list[next_level_index])
 
-            outputs_minimap, outputs_mask, attn_mask, tgt_mask, nt_label = self.forward_prediction_heads(
-                output, mask_features, attn_mask_target_size=size_list[(i + 1) % self.num_feature_levels])
-
-            # Predictions of all passes are recorded, but only the last output is used in this code
-            predictions_class.append(outputs_minimap)
-            predictions_mask.append(outputs_mask)
+                # Predictions of all passes are recorded, but only the last query content is used in this code
+                predictions_class.append(outputs_minimap)
+                predictions_mask.append(outputs_mask)
 
         out = {
             'pred_logits': predictions_class[-1],
@@ -248,8 +249,8 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         }
         return out
 
-    def forward_prediction_heads(self, output, mask_features, attn_mask_target_size):
-        region_features = self.decoder_norm(output)
+    def forward_prediction_heads(self, query_content, mask_features, attn_mask_target_size):
+        region_features = self.decoder_norm(query_content)
         region_features = region_features.transpose(0, 1)
 
 

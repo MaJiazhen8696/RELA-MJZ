@@ -113,5 +113,5 @@ class ReferringHead(nn.Module):
     def layers(self, features, lang_feat, lang_mask):
         mask_features, _, multi_scale_features = self.pixel_decoder.forward_features(features)
         if self.transformer_in_feature == "multi_scale_pixel_decoder":
-            predictions = self.predictor(multi_scale_features, mask_features, lang_feat, None)
+            predictions = self.predictor(multi_scale_features, mask_features, lang_feat, lang_mask)
         return predictions

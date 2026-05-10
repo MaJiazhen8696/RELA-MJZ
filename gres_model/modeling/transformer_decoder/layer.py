@@ -91,14 +91,14 @@ class CrossAttentionLayer(nn.Module):
                      memory_key_padding_mask: Optional[Tensor] = None,
                      pos: Optional[Tensor] = None,
                      query_pos: Optional[Tensor] = None):
-        tgt2 = self.multihead_attn(query=self.with_pos_embed(tgt, query_pos),
-                                   key=self.with_pos_embed(memory, pos),
-                                   value=memory, attn_mask=memory_mask,
-                                   key_padding_mask=memory_key_padding_mask)[0]
+        tgt2, attn_map = self.multihead_attn(query=self.with_pos_embed(tgt, query_pos),
+                                             key=self.with_pos_embed(memory, pos),
+                                             value=memory, attn_mask=memory_mask,
+                                             key_padding_mask=memory_key_padding_mask)
         tgt = tgt + self.dropout(tgt2)
         tgt = self.norm(tgt)
 
-        return tgt
+        return tgt, attn_map
 
     def forward_pre(self, tgt, memory,
                     memory_mask: Optional[Tensor] = None,
@@ -106,13 +106,13 @@ class CrossAttentionLayer(nn.Module):
                     pos: Optional[Tensor] = None,
                     query_pos: Optional[Tensor] = None):
         tgt2 = self.norm(tgt)
-        tgt2 = self.multihead_attn(query=self.with_pos_embed(tgt2, query_pos),
-                                   key=self.with_pos_embed(memory, pos),
-                                   value=memory, attn_mask=memory_mask,
-                                   key_padding_mask=memory_key_padding_mask)[0]
+        tgt2, attn_map = self.multihead_attn(query=self.with_pos_embed(tgt2, query_pos),
+                                             key=self.with_pos_embed(memory, pos),
+                                             value=memory, attn_mask=memory_mask,
+                                             key_padding_mask=memory_key_padding_mask)
         tgt = tgt + self.dropout(tgt2)
 
-        return tgt
+        return tgt, attn_map
 
     def forward(self, tgt, memory,
                 memory_mask: Optional[Tensor] = None,

@@ -152,7 +152,7 @@ class GRES(nn.Module):
                     losses.pop(k)
             return losses
         else:
-            mask_pred_results = outputs["pred_masks"]
+            mask_pred_results = outputs["final_masks"]
             # upsample masks
             mask_pred_results = F.interpolate(
                 mask_pred_results,

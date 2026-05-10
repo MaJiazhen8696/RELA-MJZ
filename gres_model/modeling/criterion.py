@@ -35,7 +35,7 @@ class ReferringCriterion(nn.Module):
         return loss_map[loss](outputs, targets)
 
     def loss_masks_refer(self, outputs, targets):
-        src_masks = outputs["pred_masks"]
+        src_masks = outputs["final_masks"]
         src_minimap = outputs["pred_logits"].permute(0,2,1)
         src_nt_label = outputs["nt_label"]
 
@@ -71,4 +71,3 @@ class ReferringCriterion(nn.Module):
         losses.update(self.loss_masks_refer(outputs, targets))
 
         return losses
-

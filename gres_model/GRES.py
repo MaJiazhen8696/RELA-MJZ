@@ -85,7 +85,8 @@ class GRES(nn.Module):
         mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
         
         weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight,
-                       "loss_inst_matched": 2.0, "loss_inst_bg": 0.1, "loss_contrastive": 1.0}
+                       "loss_inst_matched_bce": 2.0, "loss_inst_matched_dice": 4.0,
+                       "loss_contrastive": 2.0}
 
         losses = ["masks"]
 
@@ -205,6 +206,5 @@ class GRES(nn.Module):
         return new_targets
 
     def refer_inference(self, mask_pred, nt_pred):
-        mask_pred = mask_pred.sigmoid()
         nt_pred = nt_pred.sigmoid()
         return mask_pred, nt_pred

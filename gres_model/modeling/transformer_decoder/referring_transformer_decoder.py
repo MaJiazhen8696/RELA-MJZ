@@ -116,7 +116,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                     dropout=0.0,
                     normalize_before=pre_norm,
                 )
-        self.early_query_lang_att_layers = nn.ModuleList(
+        self.query_lang_att_layers = nn.ModuleList(
             [
                 CrossAttentionLayer(
                     d_model=hidden_dim,
@@ -124,7 +124,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                     dropout=0.0,
                     normalize_before=pre_norm,
                 )
-                for _ in range(2)
+                for _ in range(self.num_decoder_rounds)
             ]
         )
 
@@ -139,20 +139,13 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         nn.init.xavier_uniform_(self.lang_proj.weight)
 
         # prediction heads
-        if self.mask_classification:
-            self.minimap_embed = nn.Linear(hidden_dim, num_classes + 1)
-        self.nt_embed = MLP(hidden_dim, hidden_dim, 2, 2) # nn.Linear(hidden_dim, num_classes + 1)
+        self.nt_embed = MLP(hidden_dim, hidden_dim, 2, 2)
         self.mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
-        self.visual_proj = Linear(mask_dim, hidden_dim, False)
-        self.semantic_proj = Linear(hidden_dim, hidden_dim, False)
-        nn.init.xavier_uniform_(self.visual_proj.weight)
-        nn.init.xavier_uniform_(self.semantic_proj.weight)
-
-        # Temperature annealing for evidence bottleneck
-        self.tau_max = 2.0
-        self.tau_min = 0.1
-        self.tau_warmup_steps = 5000
-        self.register_buffer('_step', torch.zeros(1, dtype=torch.long), persistent=False)
+        self.vis_match_proj = Linear(mask_dim, hidden_dim, False)
+        self.lang_match_proj = Linear(hidden_dim, hidden_dim, False)
+        nn.init.xavier_uniform_(self.vis_match_proj.weight)
+        nn.init.xavier_uniform_(self.lang_match_proj.weight)
+        self.gate_logit_scale = nn.Parameter(torch.tensor(5.0))
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -171,11 +164,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["mask_dim"] = cfg.MODEL.SEM_SEG_HEAD.MASK_DIM
 
         return ret
-
-    def _get_tau(self):
-        """Compute current bottleneck temperature with linear annealing."""
-        progress = min(1.0, self._step.item() / max(1, self.tau_warmup_steps))
-        return self.tau_max - (self.tau_max - self.tau_min) * progress
 
     def forward(self, x, mask_features, lang_feat, lang_mask):
         src = []
@@ -207,15 +195,17 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             query_pos=query_pos,
         )
 
-        query_semantic_feat = None
-        attn_early = None
-
-        # Query masks are used only to build the mask-guided attention mask inside the decoder.
-        region_features, region_embed, query_mask, attn_mask = self.forward_mask_heads(
-            query_content, mask_features, attn_mask_target_size=size_list[0])
-
         # ReLA is applied multiple times for perfromance
         for decoder_round in range(self.num_decoder_rounds):
+            query_content, lang_attn_weights = self.query_lang_att_layers[decoder_round](
+                query_content,
+                lang_memory,
+                memory_key_padding_mask=lang_padding_mask,
+                query_pos=query_pos,
+            )
+            query_mask, attn_mask = self.forward_mask_heads(
+                query_content, mask_features, attn_mask_target_size=size_list[0])
+
             for level_index in range(self.num_feature_levels):
                 next_level_index = (level_index + 1) % self.num_feature_levels
                 attn_mask[torch.where(attn_mask.sum(-1) == attn_mask.shape[-1])] = False
@@ -228,19 +218,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                     pos=pos[level_index], query_pos=query_pos
                 )
 
-                if decoder_round == 0 and level_index < 2:
-                    query_content, attn_early = self.early_query_lang_att_layers[level_index](
-                        query_content,
-                        lang_memory,
-                        memory_key_padding_mask=lang_padding_mask,
-                        query_pos=query_pos,
-                    )
-                    if level_index == 1:
-                        query_semantic_feat = torch.bmm(
-                            attn_early,
-                            lang_memory.transpose(0, 1),
-                        )
-
                 # RLA vision attention
                 # self attention itself has a skip connection
                 query_content = self.query_self_attn_layers[decoder_round][level_index](
@@ -252,66 +229,54 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 # Postprocessing
                 query_content = self.ffn_layers[decoder_round][level_index](query_content)
 
-                region_features, region_embed, query_mask, attn_mask = self.forward_mask_heads(
+                query_mask, attn_mask = self.forward_mask_heads(
                     query_content, mask_features, attn_mask_target_size=size_list[next_level_index])
 
-        # ---- Token-Level Evidence Bottleneck ----
-        # Step 1: Pool visual features per query
-        mask_weights = query_mask.sigmoid().flatten(2)
-        mask_weights = mask_weights / mask_weights.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-        query_visual_feat = torch.bmm(mask_weights, mask_features.flatten(2).transpose(1, 2))
 
-        # Step 2: Token-level cosine similarity  [B, Q, L]
-        v_proj = F.normalize(self.visual_proj(query_visual_feat), dim=-1)       # [B, Q, D]
-        l_proj = F.normalize(self.semantic_proj(lang_memory.transpose(0, 1)), dim=-1)  # [B, L, D]
-        evidence = torch.bmm(v_proj, l_proj.transpose(1, 2))                   # [B, Q, L]
+        region_features = self.decoder_norm(query_content)
+        region_features = region_features.transpose(0, 1)
 
-        # Step 3: Mask out padding tokens (set to high evidence so they don't trigger bottleneck)
-        evidence = evidence.masked_fill(lang_padding_mask.unsqueeze(1), 1.0)
 
-        # Step 4: Attention-weighted smooth-min (bottleneck)
-        tau = self._get_tau()
-        if self.training:
-            self._step += 1
-        attn_w = attn_early.clamp(min=1e-6)              # [B, Q, L]
-        neg_ev_tau = -evidence / tau                      # [B, Q, L]
-        neg_ev_max = neg_ev_tau.max(dim=-1, keepdim=True).values  # for numerical stability
-        weighted_exp = attn_w * torch.exp(neg_ev_tau - neg_ev_max)
-        log_wsum = torch.log(weighted_exp.sum(dim=-1).clamp(min=1e-8))
-        query_vs_sim = -tau * (log_wsum + neg_ev_max.squeeze(-1))  # [B, Q]
+        mask_weight = query_mask.detach().sigmoid()
+        area = mask_weight.sum(dim=[-1, -2]).clamp(min=1.0).unsqueeze(-1)
+        query_vis = torch.einsum("bqhw,bchw->bqc", mask_weight, mask_features) / area
+        query_vis = self.vis_match_proj(query_vis)
 
-        # Step 5: Fuse masks
-        query_vs_weight = query_vs_sim.sigmoid()
-        final_mask = torch.einsum("bq,bqhw->bhw", query_vs_weight, query_mask).unsqueeze(1)
+        token_lang = self.lang_match_proj(lang_memory.permute(1, 0, 2))  # (B, N_l, D)
+        query_lang = torch.einsum("bqn,bnd->bqd", lang_attn_weights.detach(), token_lang)
 
-        outputs_minimap = self.minimap_embed(region_features)
+        query_vis = F.normalize(query_vis, dim=-1)
+        query_lang = F.normalize(query_lang, dim=-1)
+
+
+        query_vs_sim = (query_vis * query_lang).sum(dim=-1)
+        query_gate_logits = query_vs_sim * self.gate_logit_scale  # (B, Q)
+        gate = query_gate_logits.sigmoid()
+        effective_p = query_mask.sigmoid() * gate[..., None, None]
+        log_complement = torch.log1p(-effective_p.clamp(max=1.0 - 1e-6))
+        final_probs = -torch.expm1(log_complement.sum(dim=1, keepdim=True))
+
         nt_label = self.nt_embed(region_features)
         nt_label = nt_label.mean(dim=1) # Global average pooling
 
         out = {
-            'pred_logits': outputs_minimap,
-            'final_masks': final_mask,
             'query_masks': query_mask,
+            'final_masks': final_probs,
             'nt_label': nt_label,
-            'query_semantic_feat': query_semantic_feat,
-            'query_visual_feat': query_visual_feat,
-            'query_vs_sim': query_vs_sim,
+            'query_gate_logits': query_gate_logits,
         }
         return out
+
 
     def forward_mask_heads(self, query_content, mask_features, attn_mask_target_size):
         region_features = self.decoder_norm(query_content)
         region_features = region_features.transpose(0, 1)
 
-
         region_embed = self.mask_embed(region_features)
-        # F_region * F_mask -> all masks
-        # Note: here we used region feature after RLA for mask prediction
-        #       this can greatly enhance the training stability
         query_mask = torch.einsum("bqc,bchw->bqhw", region_embed, mask_features)
 
         attn_mask = F.interpolate(query_mask, size=attn_mask_target_size, mode="bilinear", align_corners=False)
         attn_mask = (attn_mask.sigmoid().flatten(2).unsqueeze(1).repeat(1, self.num_heads, 1, 1).flatten(0, 1) < 0.5).bool()
         attn_mask = attn_mask.detach()
 
-        return region_features, region_embed, query_mask, attn_mask
+        return query_mask, attn_mask

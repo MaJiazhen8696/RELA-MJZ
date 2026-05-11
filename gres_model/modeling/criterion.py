@@ -71,7 +71,6 @@ class ReferringCriterion(nn.Module):
 
     def loss_masks_refer(self, outputs, targets):
         src_masks = outputs["final_masks"]
-        src_minimap = outputs["pred_logits"].permute(0,2,1)
         src_nt_label = outputs["nt_label"]
 
         masks = [t["gt_mask_merged"] for t in targets]
@@ -83,21 +82,19 @@ class ReferringCriterion(nn.Module):
         h, w = target_masks.shape[-2:]
         src_masks = F.interpolate(src_masks, (h, w), mode='bilinear', align_corners=False)
 
-        target_minimap = F.interpolate(target_masks, (10, 10), mode='bilinear', align_corners=False).flatten(start_dim=1)
-
         weight = torch.FloatTensor([0.9, 1.1]).to(src_masks)
         target_masks_float = target_masks.float()
-        loss_final_mask = F.binary_cross_entropy_with_logits(
-            src_masks.float(),
-            target_masks_float,
-            reduction="none",
-        )
+        with torch.cuda.amp.autocast(enabled=False):
+            loss_final_mask = F.binary_cross_entropy(
+                src_masks.float().clamp(1e-6, 1 - 1e-6),
+                target_masks_float.float(),
+                reduction="none",
+            )
         pixel_weight = target_masks_float * weight[1] + (1 - target_masks_float) * weight[0]
         loss_final_mask = (loss_final_mask * pixel_weight).sum() / pixel_weight.sum().clamp(min=1.0)
 
         loss_mask = \
             loss_final_mask + \
-            refer_ce_loss_jit(src_minimap, target_minimap.squeeze(1).long(), weight) * 0.1 + \
             refer_ce_loss_jit(src_nt_label, target_nts, weight) * 0.1
 
         losses = {
@@ -111,9 +108,7 @@ class ReferringCriterion(nn.Module):
     def loss_instance_masks(self, outputs, targets, indices):
         """Instance-level mask loss with Hungarian matching.
 
-        Returns two separate losses so they can be weighted independently:
-        - ``loss_inst_matched``: matched query-GT pair supervision.
-        - ``loss_inst_bg``: unmatched queries pushed to empty + no-target penalty.
+        Returns separate losses so they can be logged and weighted independently.
         """
         query_masks = outputs["query_masks"]   # [B, Q, H, W]
         bs, num_queries, h, w = query_masks.shape
@@ -179,21 +174,22 @@ class ReferringCriterion(nn.Module):
             bg_dice = bg_dice / num_bg_samples
 
         return {
-            "loss_inst_matched": matched_bce + matched_dice,
+            "loss_inst_matched_bce": matched_bce,
+            "loss_inst_matched_dice": matched_dice,
             "loss_inst_bg": bg_bce + bg_dice,
         }
 
     def loss_contrastive(self, outputs, targets, indices):
-        """Contrastive loss on query_vs_sim using Hungarian matching results.
+        """Contrastive loss on query gate logits using Hungarian matching results.
 
         Matched queries -> target = 1 (high V-L similarity expected).
         Unmatched queries -> target = 0 (low V-L similarity expected).
         Empty samples -> all targets = 0.
         """
-        query_vs_sim = outputs["query_vs_sim"]  # [B, Q]
-        bs, num_queries = query_vs_sim.shape
+        query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
+        bs, num_queries = query_gate_logits.shape
 
-        target = torch.zeros_like(query_vs_sim)
+        target = torch.zeros_like(query_gate_logits)
         for b in range(bs):
             if targets[b]["empty"]:
                 continue  # all zeros
@@ -201,7 +197,21 @@ class ReferringCriterion(nn.Module):
             if len(matched_pred_idx) > 0:
                 target[b, matched_pred_idx] = 1.0
 
-        loss = F.binary_cross_entropy_with_logits(query_vs_sim, target)
+        loss_per_query = F.binary_cross_entropy_with_logits(
+            query_gate_logits,
+            target,
+            reduction="none",
+        )
+
+        pos_mask = target > 0.5
+        neg_mask = ~pos_mask
+
+        if pos_mask.any():
+            pos_loss = loss_per_query[pos_mask].mean()
+            neg_loss = loss_per_query[neg_mask].mean()
+            loss = 0.5 * pos_loss + 0.5 * neg_loss
+        else:
+            loss = loss_per_query[neg_mask].mean()
         return {"loss_contrastive": loss}
 
     def forward(self, outputs, targets):

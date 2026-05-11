@@ -47,7 +47,7 @@ class ReferEvaluator(DatasetEvaluator):
             assert src in self._available_sources
 
             # output mask
-            output_mask = output["ref_seg"].argmax(dim=0).to(self._cpu_device)
+            output_mask = (output["ref_seg"].squeeze(0) > 0.5).to(self._cpu_device)
             pred_mask = np.array(output_mask, dtype=np.int8)
             gt_mask = input['gt_mask_merged'].to(self._cpu_device)
             gt = np.array(gt_mask, dtype=np.int8)

@@ -148,6 +148,12 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         nn.init.xavier_uniform_(self.visual_proj.weight)
         nn.init.xavier_uniform_(self.semantic_proj.weight)
 
+        # Temperature annealing for evidence bottleneck
+        self.tau_max = 2.0
+        self.tau_min = 0.1
+        self.tau_warmup_steps = 5000
+        self.register_buffer('_step', torch.zeros(1, dtype=torch.long), persistent=False)
+
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
         ret = {}
@@ -165,6 +171,11 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["mask_dim"] = cfg.MODEL.SEM_SEG_HEAD.MASK_DIM
 
         return ret
+
+    def _get_tau(self):
+        """Compute current bottleneck temperature with linear annealing."""
+        progress = min(1.0, self._step.item() / max(1, self.tau_warmup_steps))
+        return self.tau_max - (self.tau_max - self.tau_min) * progress
 
     def forward(self, x, mask_features, lang_feat, lang_mask):
         src = []
@@ -197,6 +208,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         )
 
         query_semantic_feat = None
+        attn_early = None
 
         # Query masks are used only to build the mask-guided attention mask inside the decoder.
         region_features, region_embed, query_mask, attn_mask = self.forward_mask_heads(
@@ -243,12 +255,32 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 region_features, region_embed, query_mask, attn_mask = self.forward_mask_heads(
                     query_content, mask_features, attn_mask_target_size=size_list[next_level_index])
 
+        # ---- Token-Level Evidence Bottleneck ----
+        # Step 1: Pool visual features per query
         mask_weights = query_mask.sigmoid().flatten(2)
         mask_weights = mask_weights / mask_weights.sum(dim=-1, keepdim=True).clamp(min=1e-6)
         query_visual_feat = torch.bmm(mask_weights, mask_features.flatten(2).transpose(1, 2))
-        query_visual_proj = F.normalize(self.visual_proj(query_visual_feat), dim=-1)
-        query_semantic_proj = F.normalize(self.semantic_proj(query_semantic_feat), dim=-1)
-        query_vs_sim = (query_visual_proj * query_semantic_proj).sum(dim=-1)
+
+        # Step 2: Token-level cosine similarity  [B, Q, L]
+        v_proj = F.normalize(self.visual_proj(query_visual_feat), dim=-1)       # [B, Q, D]
+        l_proj = F.normalize(self.semantic_proj(lang_memory.transpose(0, 1)), dim=-1)  # [B, L, D]
+        evidence = torch.bmm(v_proj, l_proj.transpose(1, 2))                   # [B, Q, L]
+
+        # Step 3: Mask out padding tokens (set to high evidence so they don't trigger bottleneck)
+        evidence = evidence.masked_fill(lang_padding_mask.unsqueeze(1), 1.0)
+
+        # Step 4: Attention-weighted smooth-min (bottleneck)
+        tau = self._get_tau()
+        if self.training:
+            self._step += 1
+        attn_w = attn_early.clamp(min=1e-6)              # [B, Q, L]
+        neg_ev_tau = -evidence / tau                      # [B, Q, L]
+        neg_ev_max = neg_ev_tau.max(dim=-1, keepdim=True).values  # for numerical stability
+        weighted_exp = attn_w * torch.exp(neg_ev_tau - neg_ev_max)
+        log_wsum = torch.log(weighted_exp.sum(dim=-1).clamp(min=1e-8))
+        query_vs_sim = -tau * (log_wsum + neg_ev_max.squeeze(-1))  # [B, Q]
+
+        # Step 5: Fuse masks
         query_vs_weight = query_vs_sim.sigmoid()
         final_mask = torch.einsum("bq,bqhw->bhw", query_vs_weight, query_mask).unsqueeze(1)
 

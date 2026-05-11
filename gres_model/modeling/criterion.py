@@ -99,7 +99,7 @@ class ReferringCriterion(nn.Module):
         del target_masks
         return losses
 
-    def loss_instance_masks(self, outputs, targets):
+    def loss_instance_masks(self, outputs, targets, indices):
         """Instance-level mask loss with Hungarian matching.
 
         For each sample in the batch:
@@ -119,9 +119,6 @@ class ReferringCriterion(nn.Module):
         bs, num_queries, h, w = query_masks.shape
 
         gt_masks_list = [t["masks"] for t in targets]  # List[[N_i, H_gt, W_gt]]
-
-        # Compute Hungarian matching
-        indices = self.matcher(query_masks, gt_masks_list)
 
         total_bce = torch.tensor(0.0, device=query_masks.device)
         total_dice = torch.tensor(0.0, device=query_masks.device)
@@ -184,13 +181,39 @@ class ReferringCriterion(nn.Module):
         }
         return losses
 
+    def loss_contrastive(self, outputs, targets, indices):
+        """Contrastive loss on query_vs_sim using Hungarian matching results.
+
+        Matched queries -> target = 1 (high V-L similarity expected).
+        Unmatched queries -> target = 0 (low V-L similarity expected).
+        Empty samples -> all targets = 0.
+        """
+        query_vs_sim = outputs["query_vs_sim"]  # [B, Q]
+        bs, num_queries = query_vs_sim.shape
+
+        target = torch.zeros_like(query_vs_sim)
+        for b in range(bs):
+            if targets[b]["empty"]:
+                continue  # all zeros
+            matched_pred_idx, _ = indices[b]
+            if len(matched_pred_idx) > 0:
+                target[b, matched_pred_idx] = 1.0
+
+        loss = F.binary_cross_entropy_with_logits(query_vs_sim, target)
+        return {"loss_contrastive": loss}
+
     def forward(self, outputs, targets):
         # Compute all the requested losses
         losses = {}
         losses.update(self.loss_masks_refer(outputs, targets))
 
-        # Instance-level Hungarian matching loss
+        # Instance-level losses (Hungarian matching computed once)
         if self.matcher is not None:
-            losses.update(self.loss_instance_masks(outputs, targets))
+            query_masks = outputs["query_masks"]
+            gt_masks_list = [t["masks"] for t in targets]
+            indices = self.matcher(query_masks, gt_masks_list)
+
+            losses.update(self.loss_instance_masks(outputs, targets, indices))
+            losses.update(self.loss_contrastive(outputs, targets, indices))
 
         return losses

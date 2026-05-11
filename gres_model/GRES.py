@@ -15,6 +15,7 @@ from detectron2.structures import ImageList, Instances, BitMasks
 from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.criterion import ReferringCriterion
+from .modeling.matcher import HungarianMatcher
 
 
 @META_ARCH_REGISTRY.register()
@@ -83,13 +84,17 @@ class GRES(nn.Module):
         dice_weight = cfg.MODEL.MASK_FORMER.DICE_WEIGHT
         mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
 
-        weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight}
+        weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight,
+                       "loss_instance": 1.0}
 
         losses = ["masks"]
+
+        matcher = HungarianMatcher(cost_bce=2.0, cost_dice=5.0)
 
         criterion = ReferringCriterion(
             weight_dict=weight_dict,
             losses=losses,
+            matcher=matcher,
         )
 
         return {
@@ -186,7 +191,6 @@ class GRES(nn.Module):
             gt_masks = targets_per_image.gt_masks
             padded_masks = torch.zeros((gt_masks.shape[0], h_pad, w_pad), dtype=gt_masks.dtype, device=gt_masks.device)
             padded_masks[:, : gt_masks.shape[1], : gt_masks.shape[2]] = gt_masks
-            padded_masks = torch.zeros((gt_masks.shape[0], h_pad, w_pad), dtype=gt_masks.dtype, device=gt_masks.device)
             is_empty = torch.tensor(data_per_image['empty'], dtype=targets_per_image.gt_classes.dtype
 , device=targets_per_image.gt_classes.device)
             target_dict = {

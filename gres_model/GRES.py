@@ -83,9 +83,9 @@ class GRES(nn.Module):
         class_weight = cfg.MODEL.MASK_FORMER.CLASS_WEIGHT
         dice_weight = cfg.MODEL.MASK_FORMER.DICE_WEIGHT
         mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
-
+        
         weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight,
-                       "loss_instance": 1.0, "loss_contrastive": 1.0}
+                       "loss_inst_matched": 2.0, "loss_inst_bg": 0.1, "loss_contrastive": 1.0}
 
         losses = ["masks"]
 

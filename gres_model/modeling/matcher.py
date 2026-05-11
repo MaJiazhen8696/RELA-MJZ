@@ -59,20 +59,22 @@ class HungarianMatcher(nn.Module):
                 mode="bilinear", align_corners=False,
             ).squeeze(1)  # [N_i, h, w]
 
-            pred = pred_masks[b]  # [Q, h, w]
+            # Force FP32 for numerical stability under AMP
+            pred = pred_masks[b].float()  # [Q, h, w]
 
             # Flatten spatial dims: [Q, hw] and [N_i, hw]
             pred_flat = pred.flatten(1)       # [Q, hw]
             gt_flat = gt_resized.flatten(1)   # [N_i, hw]
 
-            # --- Sigmoid BCE cost ---
-            # Use binary_cross_entropy_with_logits for numerical stability
-            # pred_flat: [Q, hw], gt_flat: [N_i, hw]
-            # We want cost_bce[q, n] = BCE(pred[q], gt[n])
-            # Expand: [Q, 1, hw] vs [1, N_i, hw] -> [Q, N_i, hw] -> mean over hw
+            # --- Sigmoid BCE cost (numerically stable via logits) ---
+            # cost_bce[q, n] = mean_hw( BCE(pred[q], gt[n]) )
+            # Use the stable formula: max(x,0) - x*y + log(1+exp(-|x|))
             pred_sigmoid = pred_flat.sigmoid()  # [Q, hw]
-            neg_cost = -(1 - pred_sigmoid + 1e-8).log()   # [Q, hw]
-            pos_cost = -(pred_sigmoid + 1e-8).log()        # [Q, hw]
+            # Stable per-element BCE components
+            pos_cost = F.binary_cross_entropy_with_logits(
+                pred_flat, torch.ones_like(pred_flat), reduction="none")   # [Q, hw]
+            neg_cost = F.binary_cross_entropy_with_logits(
+                pred_flat, torch.zeros_like(pred_flat), reduction="none")  # [Q, hw]
             # cost_bce[q, n] = mean_hw( gt[n] * pos_cost[q] + (1 - gt[n]) * neg_cost[q] )
             cost_bce = torch.einsum("ni,qi->qn", gt_flat, pos_cost) + \
                         torch.einsum("ni,qi->qn", (1 - gt_flat), neg_cost)

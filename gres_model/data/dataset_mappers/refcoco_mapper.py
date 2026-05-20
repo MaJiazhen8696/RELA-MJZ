@@ -137,6 +137,19 @@ class RefCOCOMapper:
         ]
         instances = utils.annotations_to_instances(annos, image_shape)
 
+        candidate_annos = [
+            utils.transform_instance_annotations(obj, transforms, image_shape)
+            for obj in dataset_dict.pop("candidate_annotations")
+            if (obj.get("iscrowd", 0) == 0) and (obj.get("empty", False) == False)
+        ]
+        if len(candidate_annos) > 0:
+            candidate_instances = utils.annotations_to_instances(candidate_annos, image_shape)
+            h, w = candidate_instances.image_size
+            candidate_masks = convert_coco_poly_to_mask(candidate_instances.gt_masks.polygons, h, w)
+        else:
+            candidate_masks = torch.zeros((0, image_shape[0], image_shape[1]), dtype=torch.uint8)
+        dataset_dict["candidate_masks"] = candidate_masks
+
         empty = dataset_dict.get("empty", False)
 
         if len(instances) > 0:

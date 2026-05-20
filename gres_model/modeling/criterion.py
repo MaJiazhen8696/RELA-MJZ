@@ -56,11 +56,16 @@ def dice_loss(
 
 
 class ReferringCriterion(nn.Module):
-    def __init__(self, weight_dict, losses, matcher=None):
+    def __init__(self, weight_dict, losses, matcher=None, verification_head=None):
         super().__init__()
         self.weight_dict = weight_dict
         self.losses = losses
         self.matcher = matcher
+        # Store as plain attribute to avoid registering as a submodule —
+        # the verification_head already lives under the decoder and its
+        # parameters are managed there.  Registering it here would cause
+        # duplicate parameters in the optimizer / state_dict.
+        object.__setattr__(self, "_verification_head", verification_head)
 
     def get_loss(self, loss, outputs, targets):
         loss_map = {
@@ -117,10 +122,12 @@ class ReferringCriterion(nn.Module):
 
         matched_bce = torch.tensor(0.0, device=query_masks.device)
         matched_dice = torch.tensor(0.0, device=query_masks.device)
-        bg_bce = torch.tensor(0.0, device=query_masks.device)
-        bg_dice = torch.tensor(0.0, device=query_masks.device)
+        empty_bg_bce = torch.tensor(0.0, device=query_masks.device)
+        empty_bg_dice = torch.tensor(0.0, device=query_masks.device)
+        unmatched_outside = torch.tensor(0.0, device=query_masks.device)
         num_matched_samples = 0
-        num_bg_samples = 0
+        num_empty_bg_samples = 0
+        num_unmatched_samples = 0
 
         for b in range(bs):
             is_empty = targets[b]["empty"]
@@ -129,9 +136,9 @@ class ReferringCriterion(nn.Module):
             if is_empty:
                 pred_flat = pred_all.flatten(1)
                 tgt_flat = torch.zeros_like(pred_flat)
-                bg_bce = bg_bce + sigmoid_bce_loss(pred_flat, tgt_flat)
-                bg_dice = bg_dice + dice_loss(pred_flat, tgt_flat)
-                num_bg_samples += 1
+                empty_bg_bce = empty_bg_bce + sigmoid_bce_loss(pred_flat, tgt_flat)
+                empty_bg_dice = empty_bg_dice + dice_loss(pred_flat, tgt_flat)
+                num_empty_bg_samples += 1
                 continue
 
             matched_pred_idx, matched_gt_idx = indices[b]
@@ -153,30 +160,35 @@ class ReferringCriterion(nn.Module):
                 matched_dice = matched_dice + dice_loss(matched_pred, matched_gt)
                 num_matched_samples += 1
 
-            # --- Unmatched queries: background ---
+            # --- Unmatched queries: suppress only leakage outside the target union ---
             all_query_idx = set(range(num_queries))
             matched_set = set(matched_pred_idx.tolist())
             unmatched_idx = sorted(all_query_idx - matched_set)
 
             if len(unmatched_idx) > 0:
                 unmatched_idx_t = torch.tensor(unmatched_idx, dtype=torch.int64, device=query_masks.device)
-                unmatched_pred = pred_all[unmatched_idx_t].flatten(1)
-                unmatched_tgt = torch.zeros_like(unmatched_pred)
-                bg_bce = bg_bce + sigmoid_bce_loss(unmatched_pred, unmatched_tgt)
-                bg_dice = bg_dice + dice_loss(unmatched_pred, unmatched_tgt)
-                num_bg_samples += 1
+                unmatched_prob = pred_all[unmatched_idx_t].sigmoid()
+                merged = gt_resized.sum(dim=0, keepdim=True).clamp(max=1.0)
+                outside = 1.0 - merged
+                unmatched_outside = unmatched_outside + (
+                    unmatched_prob * outside
+                ).sum() / (outside.sum().clamp(min=1.0) * len(unmatched_idx))
+                num_unmatched_samples += 1
 
         if num_matched_samples > 0:
             matched_bce = matched_bce / num_matched_samples
             matched_dice = matched_dice / num_matched_samples
-        if num_bg_samples > 0:
-            bg_bce = bg_bce / num_bg_samples
-            bg_dice = bg_dice / num_bg_samples
+        if num_empty_bg_samples > 0:
+            empty_bg_bce = empty_bg_bce / num_empty_bg_samples
+            empty_bg_dice = empty_bg_dice / num_empty_bg_samples
+        if num_unmatched_samples > 0:
+            unmatched_outside = unmatched_outside / num_unmatched_samples
 
         return {
             "loss_inst_matched_bce": matched_bce,
             "loss_inst_matched_dice": matched_dice,
-            "loss_inst_bg": bg_bce + bg_dice,
+            "loss_empty_bg": empty_bg_bce + empty_bg_dice,
+            "loss_unmatched_outside": unmatched_outside,
         }
 
     def loss_contrastive(self, outputs, targets, indices):
@@ -214,10 +226,93 @@ class ReferringCriterion(nn.Module):
             loss = loss_per_query[neg_mask].mean()
         return {"loss_contrastive": loss}
 
+    def loss_gate_exist(self, outputs, targets):
+        """Image-expression existence loss derived from query gates."""
+        query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
+        target_empty = torch.stack([t["empty"] for t in targets]).to(query_gate_logits)
+        target_exist = 1.0 - target_empty.float()
+        exist_logit = query_gate_logits.max(dim=1).values
+        loss = F.binary_cross_entropy_with_logits(exist_logit, target_exist)
+        return {"loss_gate_exist": loss}
+
+    def _pool_masks_on_features(self, masks, mask_features):
+        """Pool per-instance region features with binary masks."""
+        feat_h, feat_w = mask_features.shape[-2:]
+        resized = F.interpolate(
+            masks.unsqueeze(1).float(),
+            size=(feat_h, feat_w),
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(1)
+        weight = resized.detach()
+        area = weight.sum(dim=[-1, -2]).clamp(min=1.0).unsqueeze(-1)
+        return torch.einsum("nhw,chw->nc", weight, mask_features) / area
+
+    def loss_oracle_verification(self, outputs, targets):
+        """Train verifier on oracle GT/candidate regions.
+
+        Positive regions come from the current expression GT masks.
+        Negative regions come from same-image candidate masks that belong to
+        other non-empty expressions.
+        """
+        mask_features = outputs["mask_features"]
+        token_feats = outputs["token_feats"]
+        token_padding_mask = outputs["token_padding_mask"]
+
+        all_logits = []
+        all_labels = []
+
+        for b, target in enumerate(targets):
+            pos_masks = target["masks"].to(mask_features.device)
+            neg_masks = target.get("candidate_masks", pos_masks[:0]).to(mask_features.device)
+
+            max_neg = max(pos_masks.shape[0] * 3, 4)
+            if neg_masks.shape[0] > max_neg:
+                neg_idx = torch.randperm(neg_masks.shape[0], device=neg_masks.device)[:max_neg]
+                neg_masks = neg_masks[neg_idx]
+
+            pos_region = self._pool_masks_on_features(pos_masks, mask_features[b])
+            neg_region = self._pool_masks_on_features(neg_masks, mask_features[b])
+            if pos_region.shape[0] + neg_region.shape[0] == 0:
+                continue
+
+            region_feats = torch.cat([pos_region, neg_region], dim=0).unsqueeze(0)
+            logits = self._verification_head(
+                region_feats,
+                token_feats[b:b + 1],
+                token_mask=token_padding_mask[b:b + 1],
+            ).squeeze(0)
+
+            labels = logits.new_zeros(logits.shape)
+            if pos_region.shape[0] > 0:
+                labels[:pos_region.shape[0]] = 1.0
+
+            all_logits.append(logits)
+            all_labels.append(labels)
+
+        if len(all_logits) == 0:
+            return {"loss_oracle_verify": mask_features.sum() * 0.0}
+
+        logits = torch.cat(all_logits)
+        labels = torch.cat(all_labels)
+        loss_per = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
+
+        pos = labels > 0.5
+        neg = ~pos
+        if pos.any() and neg.any():
+            loss = 0.5 * loss_per[pos].mean() + 0.5 * loss_per[neg].mean()
+        elif pos.any():
+            loss = loss_per[pos].mean()
+        else:
+            loss = loss_per[neg].mean()
+
+        return {"loss_oracle_verify": loss}
+
     def forward(self, outputs, targets):
         # Compute all the requested losses
         losses = {}
         losses.update(self.loss_masks_refer(outputs, targets))
+        losses.update(self.loss_oracle_verification(outputs, targets))
 
         # Instance-level losses (Hungarian matching computed once)
         if self.matcher is not None:
@@ -226,6 +321,9 @@ class ReferringCriterion(nn.Module):
             indices = self.matcher(query_masks, gt_masks_list)
 
             losses.update(self.loss_instance_masks(outputs, targets, indices))
-            losses.update(self.loss_contrastive(outputs, targets, indices))
+            # NOTE: loss_contrastive is intentionally removed — it trained the
+            # verification_head using noisy Hungarian matching labels, which
+            # conflicts with the clean oracle supervision from loss_oracle_verify.
+            losses.update(self.loss_gate_exist(outputs, targets))
 
         return losses

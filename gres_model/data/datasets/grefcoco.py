@@ -61,6 +61,42 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
 
     ann_lib = {}
 
+    def _build_annotation(anno_dict, image_id):
+        ann_id = anno_dict["id"]
+        assert anno_dict["image_id"] == image_id
+
+        if ann_id in ann_lib:
+            return ann_lib[ann_id]
+
+        ann = {key: anno_dict[key] for key in ann_keys if key in anno_dict}
+        ann["id"] = ann_id
+        ann["bbox_mode"] = BoxMode.XYWH_ABS
+        ann["empty"] = False
+
+        segm = anno_dict.get("segmentation", None)
+        assert segm  # either list[list[float]] or dict(RLE)
+        if isinstance(segm, dict):
+            if isinstance(segm["counts"], list):
+                # convert to compressed RLE
+                segm = mask_util.frPyObjects(segm, *segm["size"])
+        else:
+            # filter out invalid polygons (< 3 points)
+            segm = [poly for poly in segm if len(poly) % 2 == 0 and len(poly) >= 6]
+            if len(segm) == 0:
+                return None  # ignore this instance
+        ann["segmentation"] = segm
+        ann_lib[ann_id] = ann
+        return ann
+
+    image_to_candidate_ann_ids = {}
+    for ref in refs:
+        for ann_id in ref["ann_id"]:
+            if ann_id == -1 or refer_api.Anns[ann_id]["iscrowd"]:
+                continue
+            image_to_candidate_ann_ids.setdefault(ref["image_id"], [])
+            if ann_id not in image_to_candidate_ann_ids[ref["image_id"]]:
+                image_to_candidate_ann_ids[ref["image_id"]].append(ann_id)
+
     NT_count = 0
     MT_count = 0
 
@@ -76,8 +112,7 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
         # This fails only when the data parsing logic or the annotation file is buggy.
         assert ref_dict['image_id'] == image_id
         assert ref_dict['split'] == split
-        if not isinstance(ref_dict['ann_id'], list):
-            ref_dict['ann_id'] = [ref_dict['ann_id']]
+        assert isinstance(ref_dict['ann_id'], list)
 
         # No target samples
         if None in anno_dicts:
@@ -94,37 +129,20 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
             record['empty'] = False
             obj = []
             for anno_dict in anno_dicts:
-                ann_id = anno_dict['id']
-                if anno_dict['iscrowd']:
-                    continue
-                assert anno_dict["image_id"] == image_id
-                assert ann_id in ref_dict['ann_id']
-
-                if ann_id in ann_lib:
-                    ann = ann_lib[ann_id]
-                else:
-                    ann = {key: anno_dict[key] for key in ann_keys if key in anno_dict}
-                    ann["bbox_mode"] = BoxMode.XYWH_ABS
-                    ann["empty"] = False
- 
-                    segm = anno_dict.get("segmentation", None)
-                    assert segm  # either list[list[float]] or dict(RLE)
-                    if isinstance(segm, dict):
-                        if isinstance(segm["counts"], list):
-                            # convert to compressed RLE
-                            segm = mask_util.frPyObjects(segm, *segm["size"])
-                    else:
-                        # filter out invalid polygons (< 3 points)
-                        segm = [poly for poly in segm if len(poly) % 2 == 0 and len(poly) >= 6]
-                        if len(segm) == 0:
-                            num_instances_without_valid_segmentation += 1
-                            continue  # ignore this instance
-                    ann["segmentation"] = segm
-                    ann_lib[ann_id] = ann
-
-                obj.append(ann)
+                ann = _build_annotation(anno_dict, image_id)
+                if ann is not None:
+                    obj.append(ann)
 
         record["annotations"] = obj
+        record["candidate_annotations"] = [
+            ann
+            for ann in (
+                _build_annotation(refer_api.Anns[ann_id], image_id)
+                for ann_id in image_to_candidate_ann_ids.get(image_id, [])
+                if ann_id not in ref_dict['ann_id']
+            )
+            if ann is not None
+        ]
 
         # Process referring expressions
         sents = ref_dict['sentences']

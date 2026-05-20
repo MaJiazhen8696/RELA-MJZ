@@ -23,6 +23,57 @@ def build_transformer_decoder(cfg, in_channels, mask_classification=True):
     return TRANSFORMER_DECODER_REGISTRY.get(name)(cfg, in_channels, mask_classification)
 
 
+class InstanceTextVerificationHead(nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.region_proj = Linear(hidden_dim, hidden_dim)
+        self.token_proj = Linear(hidden_dim, hidden_dim)
+        self.fuse_mlp = nn.Sequential(
+            Linear(hidden_dim * 4, hidden_dim),
+            nn.ReLU(inplace=True),
+            Linear(hidden_dim, hidden_dim),
+            nn.ReLU(inplace=True),
+            Linear(hidden_dim, 1),
+        )
+        self.scale = hidden_dim ** -0.5
+
+        nn.init.xavier_uniform_(self.region_proj.weight)
+        nn.init.xavier_uniform_(self.token_proj.weight)
+        for layer in self.fuse_mlp:
+            if isinstance(layer, Linear):
+                nn.init.xavier_uniform_(layer.weight)
+                nn.init.constant_(layer.bias, 0)
+
+    def forward(self, region_feats, token_feats, token_mask=None, token_prior=None):
+        """
+        Args:
+            region_feats: [B, N, C]
+            token_feats:  [B, L, C]
+            token_mask:   [B, L], True means padding.
+            token_prior:  [B, N, L], optional detached prior over tokens.
+        """
+        region = self.region_proj(region_feats)
+        token = self.token_proj(token_feats)
+
+        attn_logits = torch.einsum("bnc,blc->bnl", region, token) * self.scale
+        if token_prior is not None:
+            attn_logits = attn_logits + token_prior.to(attn_logits).clamp(min=1e-6).log()
+        attn_logits = attn_logits.masked_fill(token_mask[:, None, :], -1e4)
+
+        attn = attn_logits.softmax(dim=-1)
+        attended_text = torch.einsum("bnl,blc->bnc", attn, token)
+        fused = torch.cat(
+            [
+                region,
+                attended_text,
+                region * attended_text,
+                torch.abs(region - attended_text),
+            ],
+            dim=-1,
+        )
+        return self.fuse_mlp(fused).squeeze(-1)
+
+
 @TRANSFORMER_DECODER_REGISTRY.register()
 class MultiScaleMaskedReferringDecoder(nn.Module):
 
@@ -141,11 +192,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         # prediction heads
         self.nt_embed = MLP(hidden_dim, hidden_dim, 2, 2)
         self.mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
-        self.vis_match_proj = Linear(mask_dim, hidden_dim, False)
-        self.lang_match_proj = Linear(hidden_dim, hidden_dim, False)
-        nn.init.xavier_uniform_(self.vis_match_proj.weight)
-        nn.init.xavier_uniform_(self.lang_match_proj.weight)
-        self.gate_logit_scale = nn.Parameter(torch.tensor(5.0))
+        self.verification_head = InstanceTextVerificationHead(hidden_dim)
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -239,18 +286,14 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         mask_weight = query_mask.detach().sigmoid()
         area = mask_weight.sum(dim=[-1, -2]).clamp(min=1.0).unsqueeze(-1)
-        query_vis = torch.einsum("bqhw,bchw->bqc", mask_weight, mask_features) / area
-        query_vis = self.vis_match_proj(query_vis)
-
-        token_lang = self.lang_match_proj(lang_memory.permute(1, 0, 2))  # (B, N_l, D)
-        query_lang = torch.einsum("bqn,bnd->bqd", lang_attn_weights.detach(), token_lang)
-
-        query_vis = F.normalize(query_vis, dim=-1)
-        query_lang = F.normalize(query_lang, dim=-1)
-
-
-        query_vs_sim = (query_vis * query_lang).sum(dim=-1)
-        query_gate_logits = query_vs_sim * self.gate_logit_scale  # (B, Q)
+        query_region = torch.einsum("bqhw,bchw->bqc", mask_weight, mask_features) / area
+        token_lang = lang_memory.permute(1, 0, 2)
+        query_gate_logits = self.verification_head(
+            query_region,
+            token_lang,
+            token_mask=lang_padding_mask,
+            token_prior=lang_attn_weights.detach(),
+        )
         gate = query_gate_logits.sigmoid()
         effective_p = query_mask.sigmoid() * gate[..., None, None]
         log_complement = torch.log1p(-effective_p.clamp(max=1.0 - 1e-6))
@@ -264,6 +307,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             'final_masks': final_probs,
             'nt_label': nt_label,
             'query_gate_logits': query_gate_logits,
+            'mask_features': mask_features,
+            'token_feats': token_lang,
+            'token_padding_mask': lang_padding_mask,
         }
         return out
 

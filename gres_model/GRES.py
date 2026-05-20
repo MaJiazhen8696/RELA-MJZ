@@ -86,7 +86,9 @@ class GRES(nn.Module):
         
         weight_dict = {"loss_ce": class_weight, "loss_mask": mask_weight, "loss_dice": dice_weight,
                        "loss_inst_matched_bce": 2.0, "loss_inst_matched_dice": 4.0,
-                       "loss_contrastive": 2.0}
+                       "loss_empty_bg": 0.5, "loss_unmatched_outside": 0.1,
+                       "loss_gate_exist": 0.2,
+                       "loss_oracle_verify": 2.0}
 
         losses = ["masks"]
 
@@ -96,6 +98,7 @@ class GRES(nn.Module):
             weight_dict=weight_dict,
             losses=losses,
             matcher=matcher,
+            verification_head=sem_seg_head.predictor.verification_head,
         )
 
         return {
@@ -158,7 +161,7 @@ class GRES(nn.Module):
                     losses.pop(k)
             return losses
         else:
-            mask_pred_results = outputs["final_masks"]
+            mask_pred_results = outputs["query_masks"]
             # upsample masks
             mask_pred_results = F.interpolate(
                 mask_pred_results,
@@ -167,16 +170,16 @@ class GRES(nn.Module):
                 align_corners=False,
             )
 
-            nt_pred_results = outputs["nt_label"]
+            gate_pred_results = outputs["query_gate_logits"]
 
             del outputs
 
             processed_results = []
-            for mask_pred_result, nt_pred_result, input_per_image, image_size in zip(
-                mask_pred_results, nt_pred_results, batched_inputs, images.image_sizes
+            for mask_pred_result, gate_pred_result, input_per_image, image_size in zip(
+                mask_pred_results, gate_pred_results, batched_inputs, images.image_sizes
             ):
                 processed_results.append({})
-                r, nt = retry_if_cuda_oom(self.refer_inference)(mask_pred_result, nt_pred_result)
+                r, nt = retry_if_cuda_oom(self.refer_inference)(mask_pred_result, gate_pred_result)
                 processed_results[-1]["ref_seg"] = r
                 processed_results[-1]["nt_label"] = nt
 
@@ -192,12 +195,21 @@ class GRES(nn.Module):
             gt_masks = targets_per_image.gt_masks
             padded_masks = torch.zeros((gt_masks.shape[0], h_pad, w_pad), dtype=gt_masks.dtype, device=gt_masks.device)
             padded_masks[:, : gt_masks.shape[1], : gt_masks.shape[2]] = gt_masks
+            candidate_masks = data_per_image["candidate_masks"].to(self.device)
+            padded_candidate_masks = torch.zeros(
+                (candidate_masks.shape[0], h_pad, w_pad),
+                dtype=candidate_masks.dtype,
+                device=candidate_masks.device,
+            )
+            padded_candidate_masks[:, : candidate_masks.shape[1], : candidate_masks.shape[2]] = candidate_masks
+
             is_empty = torch.tensor(data_per_image['empty'], dtype=targets_per_image.gt_classes.dtype
 , device=targets_per_image.gt_classes.device)
             target_dict = {
                     "labels": targets_per_image.gt_classes,
                     "masks": padded_masks,
                     "empty": is_empty,
+                    "candidate_masks": padded_candidate_masks,
                 }
             if data_per_image["gt_mask_merged"] is not None:
                 target_dict["gt_mask_merged"] = data_per_image["gt_mask_merged"].to(self.device)
@@ -205,6 +217,18 @@ class GRES(nn.Module):
             new_targets.append(target_dict)
         return new_targets
 
-    def refer_inference(self, mask_pred, nt_pred):
-        nt_pred = nt_pred.sigmoid()
+    def refer_inference(self, query_masks, query_gate_logits):
+        gate = query_gate_logits.sigmoid()
+        tau = 0.5
+        gate_max = gate.max()
+
+        if gate_max < tau:
+            mask_pred = query_masks.new_zeros((1, query_masks.shape[-2], query_masks.shape[-1]))
+        else:
+            selected = gate > tau
+            if not selected.any():
+                selected[gate.argmax()] = True
+            mask_pred = query_masks[selected].sigmoid().max(dim=0, keepdim=True).values
+
+        nt_pred = torch.stack([gate_max - tau, tau - gate_max])
         return mask_pred, nt_pred

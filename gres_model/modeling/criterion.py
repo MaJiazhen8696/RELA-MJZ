@@ -124,7 +124,8 @@ class ReferringCriterion(nn.Module):
         matched_dice = torch.tensor(0.0, device=query_masks.device)
         empty_bg_bce = torch.tensor(0.0, device=query_masks.device)
         empty_bg_dice = torch.tensor(0.0, device=query_masks.device)
-        unmatched_outside = torch.tensor(0.0, device=query_masks.device)
+        unmatched_bce = torch.tensor(0.0, device=query_masks.device)
+        unmatched_dice = torch.tensor(0.0, device=query_masks.device)
         num_matched_samples = 0
         num_empty_bg_samples = 0
         num_unmatched_samples = 0
@@ -144,9 +145,6 @@ class ReferringCriterion(nn.Module):
             matched_pred_idx, matched_gt_idx = indices[b]
             gt = gt_masks_list[b]
 
-            if gt.shape[0] == 0:
-                continue
-
             gt_resized = F.interpolate(
                 gt.unsqueeze(1).float(), size=(h, w),
                 mode="bilinear", align_corners=False,
@@ -156,24 +154,24 @@ class ReferringCriterion(nn.Module):
             if len(matched_pred_idx) > 0:
                 matched_pred = pred_all[matched_pred_idx].flatten(1)
                 matched_gt = gt_resized[matched_gt_idx].flatten(1)
-                matched_bce = matched_bce + sigmoid_bce_loss(matched_pred, matched_gt)
-                matched_dice = matched_dice + dice_loss(matched_pred, matched_gt)
-                num_matched_samples += 1
+                num_matched = matched_pred.shape[0]
+                matched_bce = matched_bce + sigmoid_bce_loss(matched_pred, matched_gt) * num_matched
+                matched_dice = matched_dice + dice_loss(matched_pred, matched_gt) * num_matched
+                num_matched_samples += num_matched
 
-            # --- Unmatched queries: suppress only leakage outside the target union ---
+            # --- Unmatched queries: push to all-zeros ---
             all_query_idx = set(range(num_queries))
             matched_set = set(matched_pred_idx.tolist())
             unmatched_idx = sorted(all_query_idx - matched_set)
 
             if len(unmatched_idx) > 0:
                 unmatched_idx_t = torch.tensor(unmatched_idx, dtype=torch.int64, device=query_masks.device)
-                unmatched_prob = pred_all[unmatched_idx_t].sigmoid()
-                merged = gt_resized.sum(dim=0, keepdim=True).clamp(max=1.0)
-                outside = 1.0 - merged
-                unmatched_outside = unmatched_outside + (
-                    unmatched_prob * outside
-                ).sum() / (outside.sum().clamp(min=1.0) * len(unmatched_idx))
-                num_unmatched_samples += 1
+                unmatched_pred = pred_all[unmatched_idx_t].flatten(1)
+                unmatched_tgt = torch.zeros_like(unmatched_pred)
+                n_unmatched = len(unmatched_idx)
+                unmatched_bce = unmatched_bce + sigmoid_bce_loss(unmatched_pred, unmatched_tgt) * n_unmatched
+                unmatched_dice = unmatched_dice + dice_loss(unmatched_pred, unmatched_tgt) * n_unmatched
+                num_unmatched_samples += n_unmatched
 
         if num_matched_samples > 0:
             matched_bce = matched_bce / num_matched_samples
@@ -182,49 +180,45 @@ class ReferringCriterion(nn.Module):
             empty_bg_bce = empty_bg_bce / num_empty_bg_samples
             empty_bg_dice = empty_bg_dice / num_empty_bg_samples
         if num_unmatched_samples > 0:
-            unmatched_outside = unmatched_outside / num_unmatched_samples
+            unmatched_bce = unmatched_bce / num_unmatched_samples
+            unmatched_dice = unmatched_dice / num_unmatched_samples
 
         return {
             "loss_inst_matched_bce": matched_bce,
             "loss_inst_matched_dice": matched_dice,
             "loss_empty_bg": empty_bg_bce + empty_bg_dice,
-            "loss_unmatched_outside": unmatched_outside,
+            "loss_unmatched_suppress": unmatched_bce + unmatched_dice,
         }
 
-    def loss_contrastive(self, outputs, targets, indices):
-        """Contrastive loss on query gate logits using Hungarian matching results.
+    def loss_empty_gate(self, outputs, targets):
+        """Push ALL query gates toward 0 for empty (no-target) expressions.
 
-        Matched queries -> target = 1 (high V-L similarity expected).
-        Unmatched queries -> target = 0 (low V-L similarity expected).
-        Empty samples -> all targets = 0.
+        This is the only clean, noise-free gate suppression: for empty samples
+        there is no Hungarian matching involved, so labels are exact.
+        For non-empty samples, gate supervision comes from:
+          - oracle_verify training the verification_head's discrimination
+          - loss_final_mask gradient through noisy-or
+        We do NOT suppress non-empty unmatched gates here because duplicate
+        positive queries would receive contradictory gradients to oracle_verify.
         """
         query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
-        bs, num_queries = query_gate_logits.shape
 
-        target = torch.zeros_like(query_gate_logits)
-        for b in range(bs):
-            if targets[b]["empty"]:
-                continue  # all zeros
-            matched_pred_idx, _ = indices[b]
-            if len(matched_pred_idx) > 0:
-                target[b, matched_pred_idx] = 1.0
+        loss = torch.tensor(0.0, device=query_gate_logits.device)
+        count = 0
 
-        loss_per_query = F.binary_cross_entropy_with_logits(
-            query_gate_logits,
-            target,
-            reduction="none",
-        )
+        for b in range(len(targets)):
+            if not targets[b]["empty"]:
+                continue
+            loss = loss + F.binary_cross_entropy_with_logits(
+                query_gate_logits[b],
+                torch.zeros_like(query_gate_logits[b]),
+            )
+            count += 1
 
-        pos_mask = target > 0.5
-        neg_mask = ~pos_mask
+        if count > 0:
+            loss = loss / count
 
-        if pos_mask.any():
-            pos_loss = loss_per_query[pos_mask].mean()
-            neg_loss = loss_per_query[neg_mask].mean()
-            loss = 0.5 * pos_loss + 0.5 * neg_loss
-        else:
-            loss = loss_per_query[neg_mask].mean()
-        return {"loss_contrastive": loss}
+        return {"loss_empty_gate": loss}
 
     def loss_gate_exist(self, outputs, targets):
         """Image-expression existence loss derived from query gates."""
@@ -249,11 +243,13 @@ class ReferringCriterion(nn.Module):
         return torch.einsum("nhw,chw->nc", weight, mask_features) / area
 
     def loss_oracle_verification(self, outputs, targets):
-        """Train verifier on oracle GT/candidate regions.
+        """Train verifier on oracle GT/candidate/background regions.
 
-        Positive regions come from the current expression GT masks.
-        Negative regions come from same-image candidate masks that belong to
-        other non-empty expressions.
+        Positive regions: current expression's GT masks.
+        Negative regions: (1) candidate masks from other expressions,
+                          (2) background region (area not covered by any
+                              GT or candidate mask), so the head learns
+                              to output low scores for background inputs.
         """
         mask_features = outputs["mask_features"]
         token_feats = outputs["token_feats"]
@@ -273,10 +269,33 @@ class ReferringCriterion(nn.Module):
 
             pos_region = self._pool_masks_on_features(pos_masks, mask_features[b])
             neg_region = self._pool_masks_on_features(neg_masks, mask_features[b])
-            if pos_region.shape[0] + neg_region.shape[0] == 0:
+
+            # --- Background region: area not covered by any GT or candidate ---
+            feat_h, feat_w = mask_features.shape[-2:]
+            all_fg_masks = torch.cat([pos_masks, neg_masks], dim=0) if (
+                pos_masks.shape[0] + neg_masks.shape[0] > 0
+            ) else pos_masks
+            if all_fg_masks.shape[0] > 0:
+                fg_union = F.interpolate(
+                    all_fg_masks.unsqueeze(1).float(),
+                    size=(feat_h, feat_w),
+                    mode="bilinear", align_corners=False,
+                ).squeeze(1).sum(dim=0).clamp(max=1.0)
+            else:
+                fg_union = torch.zeros(feat_h, feat_w, device=mask_features.device)
+            bg_mask = (1.0 - fg_union).unsqueeze(0)  # [1, H, W]
+            bg_area = bg_mask.sum()
+            if bg_area > feat_h * feat_w * 0.05:  # at least 5% background
+                bg_region = self._pool_masks_on_features(bg_mask, mask_features[b])
+            else:
+                bg_region = pos_region[:0]  # empty, skip
+
+            # Combine all regions
+            regions = [r for r in [pos_region, neg_region, bg_region] if r.shape[0] > 0]
+            if len(regions) == 0:
                 continue
 
-            region_feats = torch.cat([pos_region, neg_region], dim=0).unsqueeze(0)
+            region_feats = torch.cat(regions, dim=0).unsqueeze(0)
             logits = self._verification_head(
                 region_feats,
                 token_feats[b:b + 1],
@@ -286,6 +305,7 @@ class ReferringCriterion(nn.Module):
             labels = logits.new_zeros(logits.shape)
             if pos_region.shape[0] > 0:
                 labels[:pos_region.shape[0]] = 1.0
+            # neg_region and bg_region labels stay 0
 
             all_logits.append(logits)
             all_labels.append(labels)
@@ -321,9 +341,9 @@ class ReferringCriterion(nn.Module):
             indices = self.matcher(query_masks, gt_masks_list)
 
             losses.update(self.loss_instance_masks(outputs, targets, indices))
-            # NOTE: loss_contrastive is intentionally removed — it trained the
-            # verification_head using noisy Hungarian matching labels, which
-            # conflicts with the clean oracle supervision from loss_oracle_verify.
             losses.update(self.loss_gate_exist(outputs, targets))
+
+        # Gate suppression for empty samples only (clean, no matching noise)
+        losses.update(self.loss_empty_gate(outputs, targets))
 
         return losses

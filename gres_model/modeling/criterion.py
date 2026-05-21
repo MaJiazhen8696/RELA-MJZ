@@ -285,9 +285,6 @@ class ReferringCriterion(nn.Module):
             all_logits.append(logits)
             all_labels.append(labels)
 
-        if len(all_logits) == 0:
-            return {"loss_oracle_verify": mask_features.sum() * 0.0}
-
         logits = torch.cat(all_logits)
         labels = torch.cat(all_labels)
         loss_per = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")

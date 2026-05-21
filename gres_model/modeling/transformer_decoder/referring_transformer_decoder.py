@@ -28,6 +28,8 @@ class InstanceTextVerificationHead(nn.Module):
         super().__init__()
         self.region_proj = Linear(hidden_dim, hidden_dim)
         self.token_proj = Linear(hidden_dim, hidden_dim)
+        self.region_norm = nn.LayerNorm(hidden_dim)
+        self.token_norm = nn.LayerNorm(hidden_dim)
         self.fuse_mlp = nn.Sequential(
             Linear(hidden_dim * 4, hidden_dim),
             nn.ReLU(inplace=True),
@@ -52,8 +54,8 @@ class InstanceTextVerificationHead(nn.Module):
             token_mask:   [B, L], True means padding.
             token_prior:  [B, N, L], optional detached prior over tokens.
         """
-        region = self.region_proj(region_feats)
-        token = self.token_proj(token_feats)
+        region = self.region_norm(self.region_proj(region_feats))
+        token = self.token_norm(self.token_proj(token_feats))
 
         attn_logits = torch.einsum("bnc,blc->bnl", region, token) * self.scale
         if token_prior is not None:

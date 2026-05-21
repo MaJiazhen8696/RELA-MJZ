@@ -193,13 +193,11 @@ class ReferringCriterion(nn.Module):
     def loss_empty_gate(self, outputs, targets):
         """Push ALL query gates toward 0 for empty (no-target) expressions.
 
-        This is the only clean, noise-free gate suppression: for empty samples
-        there is no Hungarian matching involved, so labels are exact.
-        For non-empty samples, gate supervision comes from:
-          - oracle_verify training the verification_head's discrimination
-          - loss_final_mask gradient through noisy-or
-        We do NOT suppress non-empty unmatched gates here because duplicate
-        positive queries would receive contradictory gradients to oracle_verify.
+        This is the noise-free portion of the old loss_contrastive: for empty
+        samples there is no Hungarian matching involved, so the supervision
+        labels (all zeros) are exact.  For non-empty samples, gate supervision
+        comes indirectly from loss_oracle_verify through the shared
+        verification_head.
         """
         query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
 
@@ -220,6 +218,7 @@ class ReferringCriterion(nn.Module):
 
         return {"loss_empty_gate": loss}
 
+    # 需要提升  
     def loss_gate_exist(self, outputs, targets):
         """Image-expression existence loss derived from query gates."""
         query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
@@ -269,33 +268,10 @@ class ReferringCriterion(nn.Module):
 
             pos_region = self._pool_masks_on_features(pos_masks, mask_features[b])
             neg_region = self._pool_masks_on_features(neg_masks, mask_features[b])
-
-            # --- Background region: area not covered by any GT or candidate ---
-            feat_h, feat_w = mask_features.shape[-2:]
-            all_fg_masks = torch.cat([pos_masks, neg_masks], dim=0) if (
-                pos_masks.shape[0] + neg_masks.shape[0] > 0
-            ) else pos_masks
-            if all_fg_masks.shape[0] > 0:
-                fg_union = F.interpolate(
-                    all_fg_masks.unsqueeze(1).float(),
-                    size=(feat_h, feat_w),
-                    mode="bilinear", align_corners=False,
-                ).squeeze(1).sum(dim=0).clamp(max=1.0)
-            else:
-                fg_union = torch.zeros(feat_h, feat_w, device=mask_features.device)
-            bg_mask = (1.0 - fg_union).unsqueeze(0)  # [1, H, W]
-            bg_area = bg_mask.sum()
-            if bg_area > feat_h * feat_w * 0.05:  # at least 5% background
-                bg_region = self._pool_masks_on_features(bg_mask, mask_features[b])
-            else:
-                bg_region = pos_region[:0]  # empty, skip
-
-            # Combine all regions
-            regions = [r for r in [pos_region, neg_region, bg_region] if r.shape[0] > 0]
-            if len(regions) == 0:
+            if pos_region.shape[0] + neg_region.shape[0] == 0:
                 continue
 
-            region_feats = torch.cat(regions, dim=0).unsqueeze(0)
+            region_feats = torch.cat([pos_region, neg_region], dim=0).unsqueeze(0)
             logits = self._verification_head(
                 region_feats,
                 token_feats[b:b + 1],
@@ -305,7 +281,6 @@ class ReferringCriterion(nn.Module):
             labels = logits.new_zeros(logits.shape)
             if pos_region.shape[0] > 0:
                 labels[:pos_region.shape[0]] = 1.0
-            # neg_region and bg_region labels stay 0
 
             all_logits.append(logits)
             all_labels.append(labels)
@@ -343,7 +318,7 @@ class ReferringCriterion(nn.Module):
             losses.update(self.loss_instance_masks(outputs, targets, indices))
             losses.update(self.loss_gate_exist(outputs, targets))
 
-        # Gate suppression for empty samples only (clean, no matching noise)
+        # Direct gate suppression for empty samples (no matching needed)
         losses.update(self.loss_empty_gate(outputs, targets))
 
         return losses

@@ -55,6 +55,19 @@ def dice_loss(
     return loss.mean()
 
 
+def sigmoid_focal_loss(
+        inputs: torch.Tensor,
+        targets: torch.Tensor,
+        gamma: float = 2.0):
+    """Binary focal loss on logits."""
+    inputs = inputs.float()
+    targets = targets.float()
+    prob = inputs.sigmoid()
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    p_t = prob * targets + (1 - prob) * (1 - targets)
+    return (ce_loss * ((1 - p_t) ** gamma)).mean()
+
+
 class ReferringCriterion(nn.Module):
     def __init__(self, weight_dict, losses, matcher=None, verification_head=None):
         super().__init__()
@@ -122,36 +135,22 @@ class ReferringCriterion(nn.Module):
 
         matched_bce = torch.tensor(0.0, device=query_masks.device)
         matched_dice = torch.tensor(0.0, device=query_masks.device)
-        empty_bg_bce = torch.tensor(0.0, device=query_masks.device)
-        empty_bg_dice = torch.tensor(0.0, device=query_masks.device)
         unmatched_bce = torch.tensor(0.0, device=query_masks.device)
         unmatched_dice = torch.tensor(0.0, device=query_masks.device)
         num_matched_samples = 0
-        num_empty_bg_samples = 0
         num_unmatched_samples = 0
 
         for b in range(bs):
-            is_empty = targets[b]["empty"]
             pred_all = query_masks[b]  # [Q, H, W]
-
-            if is_empty:
-                pred_flat = pred_all.flatten(1)
-                tgt_flat = torch.zeros_like(pred_flat)
-                empty_bg_bce = empty_bg_bce + sigmoid_bce_loss(pred_flat, tgt_flat)
-                empty_bg_dice = empty_bg_dice + dice_loss(pred_flat, tgt_flat)
-                num_empty_bg_samples += 1
-                continue
-
             matched_pred_idx, matched_gt_idx = indices[b]
-            gt = gt_masks_list[b]
-
-            gt_resized = F.interpolate(
-                gt.unsqueeze(1).float(), size=(h, w),
-                mode="bilinear", align_corners=False,
-            ).squeeze(1)
 
             # --- Matched pairs ---
             if len(matched_pred_idx) > 0:
+                gt = gt_masks_list[b]
+                gt_resized = F.interpolate(
+                    gt.unsqueeze(1).float(), size=(h, w),
+                    mode="bilinear", align_corners=False,
+                ).squeeze(1)
                 matched_pred = pred_all[matched_pred_idx].flatten(1)
                 matched_gt = gt_resized[matched_gt_idx].flatten(1)
                 num_matched = matched_pred.shape[0]
@@ -176,9 +175,6 @@ class ReferringCriterion(nn.Module):
         if num_matched_samples > 0:
             matched_bce = matched_bce / num_matched_samples
             matched_dice = matched_dice / num_matched_samples
-        if num_empty_bg_samples > 0:
-            empty_bg_bce = empty_bg_bce / num_empty_bg_samples
-            empty_bg_dice = empty_bg_dice / num_empty_bg_samples
         if num_unmatched_samples > 0:
             unmatched_bce = unmatched_bce / num_unmatched_samples
             unmatched_dice = unmatched_dice / num_unmatched_samples
@@ -186,47 +182,25 @@ class ReferringCriterion(nn.Module):
         return {
             "loss_inst_matched_bce": matched_bce,
             "loss_inst_matched_dice": matched_dice,
-            "loss_empty_bg": empty_bg_bce + empty_bg_dice,
             "loss_unmatched_suppress": unmatched_bce + unmatched_dice,
         }
 
-    def loss_empty_gate(self, outputs, targets):
-        """Push ALL query gates toward 0 for empty (no-target) expressions.
+    def loss_gate_matched(self, outputs, targets, indices):
+        """Assignment-aware query gate loss.
 
-        This is the noise-free portion of the old loss_contrastive: for empty
-        samples there is no Hungarian matching involved, so the supervision
-        labels (all zeros) are exact.  For non-empty samples, gate supervision
-        comes indirectly from loss_oracle_verify through the shared
-        verification_head.
+        Hungarian matched queries are positives.  All other queries are
+        negatives; empty samples naturally have no matched queries, so all
+        gates are pushed to zero.
         """
         query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
+        gate_targets = torch.zeros_like(query_gate_logits)
 
-        loss = torch.tensor(0.0, device=query_gate_logits.device)
-        count = 0
+        for b, (matched_pred_idx, _) in enumerate(indices):
+            if len(matched_pred_idx) > 0:
+                gate_targets[b, matched_pred_idx] = 1.0
 
-        for b in range(len(targets)):
-            if not targets[b]["empty"]:
-                continue
-            loss = loss + F.binary_cross_entropy_with_logits(
-                query_gate_logits[b],
-                torch.zeros_like(query_gate_logits[b]),
-            )
-            count += 1
-
-        if count > 0:
-            loss = loss / count
-
-        return {"loss_empty_gate": loss}
-
-    # 需要提升  
-    def loss_gate_exist(self, outputs, targets):
-        """Image-expression existence loss derived from query gates."""
-        query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
-        target_empty = torch.stack([t["empty"] for t in targets]).to(query_gate_logits)
-        target_exist = 1.0 - target_empty.float()
-        exist_logit = query_gate_logits.max(dim=1).values
-        loss = F.binary_cross_entropy_with_logits(exist_logit, target_exist)
-        return {"loss_gate_exist": loss}
+        loss = sigmoid_focal_loss(query_gate_logits, gate_targets, gamma=2.0)
+        return {"loss_gate_matched": loss}
 
     def _pool_masks_on_features(self, masks, mask_features):
         """Pool per-instance region features with binary masks."""
@@ -315,9 +289,6 @@ class ReferringCriterion(nn.Module):
             indices = self.matcher(query_masks, gt_masks_list)
 
             losses.update(self.loss_instance_masks(outputs, targets, indices))
-            losses.update(self.loss_gate_exist(outputs, targets))
-
-        # Direct gate suppression for empty samples (no matching needed)
-        losses.update(self.loss_empty_gate(outputs, targets))
+            losses.update(self.loss_gate_matched(outputs, targets, indices))
 
         return losses

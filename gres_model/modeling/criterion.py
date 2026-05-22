@@ -230,6 +230,9 @@ class ReferringCriterion(nn.Module):
 
     def _pool_masks_on_features(self, masks, mask_features):
         """Pool per-instance region features with binary masks."""
+        if masks.shape[0] == 0:
+            return mask_features.new_zeros((0, mask_features.shape[0]))
+
         feat_h, feat_w = mask_features.shape[-2:]
         resized = F.interpolate(
             masks.unsqueeze(1).float(),
@@ -284,7 +287,6 @@ class ReferringCriterion(nn.Module):
 
             all_logits.append(logits)
             all_labels.append(labels)
-
         logits = torch.cat(all_logits)
         labels = torch.cat(all_labels)
         loss_per = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")

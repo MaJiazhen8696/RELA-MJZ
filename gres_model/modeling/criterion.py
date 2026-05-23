@@ -184,7 +184,7 @@ class ReferringCriterion(nn.Module):
             "loss_inst_matched_dice": matched_dice,
             "loss_unmatched_suppress": unmatched_bce + unmatched_dice,
         }
-
+    
     def loss_gate_matched(self, outputs, targets, indices):
         """Assignment-aware query gate loss.
 
@@ -199,8 +199,23 @@ class ReferringCriterion(nn.Module):
             if len(matched_pred_idx) > 0:
                 gate_targets[b, matched_pred_idx] = 1.0
 
-        loss = sigmoid_focal_loss(query_gate_logits, gate_targets, gamma=2.0)
-        return {"loss_gate_matched": loss}
+        loss_gate = sigmoid_focal_loss(query_gate_logits, gate_targets, gamma=2.0)
+
+        target_empty = torch.stack([t["empty"] for t in targets]).to(query_gate_logits.device).bool()
+        if target_empty.any():
+            empty_logits = query_gate_logits[target_empty]
+            empty_max_logits = empty_logits.max(dim=1).values
+            loss_empty_suppress = F.binary_cross_entropy_with_logits(
+                empty_max_logits,
+                torch.zeros_like(empty_max_logits),
+            )
+        else:
+            loss_empty_suppress = query_gate_logits.sum() * 0.0
+
+        return {
+            "loss_gate_matched": loss_gate,
+            "loss_empty_suppress": loss_empty_suppress,
+        }
 
     def _pool_masks_on_features(self, masks, mask_features):
         """Pool per-instance region features with binary masks."""
@@ -277,18 +292,16 @@ class ReferringCriterion(nn.Module):
         return {"loss_oracle_verify": loss}
 
     def forward(self, outputs, targets):
-        # Compute all the requested losses
+        # Compute Hungarian matching once, then reuse the same assignment in
+        # all query-level losses that need it.
+        query_masks = outputs["query_masks"]
+        gt_masks_list = [t["masks"] for t in targets]
+        indices = self.matcher(query_masks, gt_masks_list)
+
         losses = {}
         losses.update(self.loss_masks_refer(outputs, targets))
         losses.update(self.loss_oracle_verification(outputs, targets))
-
-        # Instance-level losses (Hungarian matching computed once)
-        if self.matcher is not None:
-            query_masks = outputs["query_masks"]
-            gt_masks_list = [t["masks"] for t in targets]
-            indices = self.matcher(query_masks, gt_masks_list)
-
-            losses.update(self.loss_instance_masks(outputs, targets, indices))
-            losses.update(self.loss_gate_matched(outputs, targets, indices))
+        losses.update(self.loss_instance_masks(outputs, targets, indices))
+        losses.update(self.loss_gate_matched(outputs, targets, indices))
 
         return losses

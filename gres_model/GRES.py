@@ -87,9 +87,10 @@ class GRES(nn.Module):
         weight_dict = {"loss_mask": 3.0,
                        "loss_inst_matched_dice": 4.0,
                        "loss_inst_matched_bce": 2.0, 
-                       "loss_unmatched_suppress": 1.0,
                        "loss_gate_matched": 2.0,
-                       "loss_oracle_verify": 2.0
+                       "loss_oracle_verify": 2.0,
+                       "loss_empty_suppress": 1.0,
+                       "loss_unmatched_suppress": 0.5
                        }
 
         losses = ["masks"]

@@ -4,23 +4,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..utils.misc import nested_tensor_from_tensor_list
-
-
-def refer_ce_loss(
-        inputs: torch.Tensor,
-        targets: torch.Tensor,
-        weight: torch.Tensor):
-
-    loss = F.cross_entropy(inputs, targets, weight=weight)
-
-    return loss
-
-
-refer_ce_loss_jit = torch.jit.script(
-    refer_ce_loss
-)  # type: torch.jit.ScriptModule
-
 
 def sigmoid_bce_loss(
         inputs: torch.Tensor,
@@ -55,19 +38,6 @@ def dice_loss(
     return loss.mean()
 
 
-def sigmoid_focal_loss(
-        inputs: torch.Tensor,
-        targets: torch.Tensor,
-        gamma: float = 2.0):
-    """Binary focal loss on logits."""
-    inputs = inputs.float()
-    targets = targets.float()
-    prob = inputs.sigmoid()
-    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
-    p_t = prob * targets + (1 - prob) * (1 - targets)
-    return (ce_loss * ((1 - p_t) ** gamma)).mean()
-
-
 class ReferringCriterion(nn.Module):
     def __init__(self, weight_dict, losses, matcher=None, verification_head=None):
         super().__init__()
@@ -81,64 +51,26 @@ class ReferringCriterion(nn.Module):
         object.__setattr__(self, "_verification_head", verification_head)
 
     def get_loss(self, loss, outputs, targets):
-        loss_map = {
-            'masks': self.loss_masks_refer,
-        }
-        assert loss in loss_map, f"do you really want to compute {loss} loss?"
-        return loss_map[loss](outputs, targets)
-
-    def loss_masks_refer(self, outputs, targets):
-        src_masks = outputs["final_masks"]
-        src_nt_label = outputs["nt_label"]
-
-        masks = [t["gt_mask_merged"] for t in targets]
-        target_masks, valid = nested_tensor_from_tensor_list(masks).decompose()
-        target_masks = target_masks.to(src_masks)
-
-        target_nts = torch.stack([t["empty"] for t in targets])
-
-        h, w = target_masks.shape[-2:]
-        src_masks = F.interpolate(src_masks, (h, w), mode='bilinear', align_corners=False)
-
-        weight = torch.FloatTensor([0.9, 1.1]).to(src_masks)
-        target_masks_float = target_masks.float()
-        with torch.cuda.amp.autocast(enabled=False):
-            loss_final_mask = F.binary_cross_entropy(
-                src_masks.float().clamp(1e-6, 1 - 1e-6),
-                target_masks_float.float(),
-                reduction="none",
-            )
-        pixel_weight = target_masks_float * weight[1] + (1 - target_masks_float) * weight[0]
-        loss_final_mask = (loss_final_mask * pixel_weight).sum() / pixel_weight.sum().clamp(min=1.0)
-
-        loss_mask = \
-            loss_final_mask + \
-            refer_ce_loss_jit(src_nt_label, target_nts, weight) * 0.1
-
-        losses = {
-            "loss_mask": loss_mask,
-        }
-
-        del src_masks
-        del target_masks
-        return losses
+        assert loss == "masks", f"do you really want to compute {loss} loss?"
+        query_masks = outputs["query_masks"]
+        gt_masks_list = [t["masks"] for t in targets]
+        indices = self.matcher(query_masks, gt_masks_list)
+        return self.loss_instance_masks(outputs, targets, indices)
 
     def loss_instance_masks(self, outputs, targets, indices):
         """Instance-level mask loss with Hungarian matching.
 
-        Returns separate losses so they can be logged and weighted independently.
+        Only matched queries are supervised. Unmatched queries are left
+        unconstrained by the mask loss and handled by the gate loss.
         """
         query_masks = outputs["query_masks"]   # [B, Q, H, W]
-        bs, num_queries, h, w = query_masks.shape
+        bs, _, h, w = query_masks.shape
 
         gt_masks_list = [t["masks"] for t in targets]  # List[[N_i, H_gt, W_gt]]
 
         matched_bce = torch.tensor(0.0, device=query_masks.device)
         matched_dice = torch.tensor(0.0, device=query_masks.device)
-        unmatched_bce = torch.tensor(0.0, device=query_masks.device)
-        unmatched_dice = torch.tensor(0.0, device=query_masks.device)
         num_matched_samples = 0
-        num_unmatched_samples = 0
 
         for b in range(bs):
             pred_all = query_masks[b]  # [Q, H, W]
@@ -158,31 +90,13 @@ class ReferringCriterion(nn.Module):
                 matched_dice = matched_dice + dice_loss(matched_pred, matched_gt) * num_matched
                 num_matched_samples += num_matched
 
-            # --- Unmatched queries: push to all-zeros ---
-            all_query_idx = set(range(num_queries))
-            matched_set = set(matched_pred_idx.tolist())
-            unmatched_idx = sorted(all_query_idx - matched_set)
-
-            if len(unmatched_idx) > 0:
-                unmatched_idx_t = torch.tensor(unmatched_idx, dtype=torch.int64, device=query_masks.device)
-                unmatched_pred = pred_all[unmatched_idx_t].flatten(1)
-                unmatched_tgt = torch.zeros_like(unmatched_pred)
-                n_unmatched = len(unmatched_idx)
-                unmatched_bce = unmatched_bce + sigmoid_bce_loss(unmatched_pred, unmatched_tgt) * n_unmatched
-                unmatched_dice = unmatched_dice + dice_loss(unmatched_pred, unmatched_tgt) * n_unmatched
-                num_unmatched_samples += n_unmatched
-
         if num_matched_samples > 0:
             matched_bce = matched_bce / num_matched_samples
             matched_dice = matched_dice / num_matched_samples
-        if num_unmatched_samples > 0:
-            unmatched_bce = unmatched_bce / num_unmatched_samples
-            unmatched_dice = unmatched_dice / num_unmatched_samples
 
         return {
             "loss_inst_matched_bce": matched_bce,
             "loss_inst_matched_dice": matched_dice,
-            "loss_unmatched_suppress": unmatched_bce + unmatched_dice,
         }
     
     def loss_gate_matched(self, outputs, targets, indices):
@@ -194,27 +108,22 @@ class ReferringCriterion(nn.Module):
         """
         query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
         gate_targets = torch.zeros_like(query_gate_logits)
+        gate_weights = query_gate_logits.new_full(query_gate_logits.shape, 0.1)
 
         for b, (matched_pred_idx, _) in enumerate(indices):
             if len(matched_pred_idx) > 0:
                 gate_targets[b, matched_pred_idx] = 1.0
+                gate_weights[b, matched_pred_idx] = 1.0
 
-        loss_gate = sigmoid_focal_loss(query_gate_logits, gate_targets, gamma=2.0)
-
-        target_empty = torch.stack([t["empty"] for t in targets]).to(query_gate_logits.device).bool()
-        if target_empty.any():
-            empty_logits = query_gate_logits[target_empty]
-            empty_max_logits = empty_logits.max(dim=1).values
-            loss_empty_suppress = F.binary_cross_entropy_with_logits(
-                empty_max_logits,
-                torch.zeros_like(empty_max_logits),
-            )
-        else:
-            loss_empty_suppress = query_gate_logits.sum() * 0.0
+        loss_gate_per_query = F.binary_cross_entropy_with_logits(
+            query_gate_logits,
+            gate_targets,
+            reduction="none",
+        )
+        loss_gate = (loss_gate_per_query * gate_weights).sum() / gate_weights.sum().clamp(min=1.0)
 
         return {
             "loss_gate_matched": loss_gate,
-            "loss_empty_suppress": loss_empty_suppress,
         }
 
     def _pool_masks_on_features(self, masks, mask_features):
@@ -233,49 +142,53 @@ class ReferringCriterion(nn.Module):
         area = weight.sum(dim=[-1, -2]).clamp(min=1.0).unsqueeze(-1)
         return torch.einsum("nhw,chw->nc", weight, mask_features) / area
 
-    def loss_oracle_verification(self, outputs, targets):
-        """Train verifier on oracle GT/candidate/background regions.
+    def loss_oracle_verification(self, outputs, targets, indices):
 
-        Positive regions: current expression's GT masks.
-        Negative regions: (1) candidate masks from other expressions,
-                          (2) background region (area not covered by any
-                              GT or candidate mask), so the head learns
-                              to output low scores for background inputs.
-        """
         mask_features = outputs["mask_features"]
-        token_feats = outputs["token_feats"]
-        token_padding_mask = outputs["token_padding_mask"]
+        query_text_feats = outputs["query_text_feats"]
 
         all_logits = []
         all_labels = []
 
         for b, target in enumerate(targets):
-            pos_masks = target["masks"].to(mask_features.device)
+            matched_pred_idx, matched_gt_idx = indices[b]
+            matched_pred_idx = matched_pred_idx.to(query_text_feats.device)
+            matched_gt_idx = matched_gt_idx.to(mask_features.device)
+            pos_masks = target["masks"].to(mask_features.device)[matched_gt_idx]
             neg_masks = target.get("candidate_masks", pos_masks[:0]).to(mask_features.device)
-
-            max_neg = max(pos_masks.shape[0] * 3, 4)
-            if neg_masks.shape[0] > max_neg:
-                neg_idx = torch.randperm(neg_masks.shape[0], device=neg_masks.device)[:max_neg]
-                neg_masks = neg_masks[neg_idx]
 
             pos_region = self._pool_masks_on_features(pos_masks, mask_features[b])
             neg_region = self._pool_masks_on_features(neg_masks, mask_features[b])
-            if pos_region.shape[0] + neg_region.shape[0] == 0:
-                continue
+            pos_text = query_text_feats[b, matched_pred_idx]
+            neg_text = query_text_feats[b]
 
-            region_feats = torch.cat([pos_region, neg_region], dim=0).unsqueeze(0)
+            region_list = [pos_region]
+            text_list = [pos_text]
+            label_list = [pos_region.new_ones((pos_region.shape[0],))]
+
+            if neg_region.shape[0] > 0:
+                num_query = neg_text.shape[0]
+                num_neg = neg_region.shape[0]
+                region_list.append(
+                    neg_region[None, :, :].expand(num_query, -1, -1).reshape(num_query * num_neg, -1)
+                )
+                text_list.append(
+                    neg_text[:, None, :].expand(-1, num_neg, -1).reshape(num_query * num_neg, -1)
+                )
+                label_list.append(pos_region.new_zeros((num_query * num_neg,)))
+
+            region_feats = torch.cat(region_list, dim=0).unsqueeze(0)
+            text_feats = torch.cat(text_list, dim=0).unsqueeze(0)
             logits = self._verification_head(
                 region_feats,
-                token_feats[b:b + 1],
-                token_mask=token_padding_mask[b:b + 1],
+                text_feats,
             ).squeeze(0)
 
-            labels = logits.new_zeros(logits.shape)
-            if pos_region.shape[0] > 0:
-                labels[:pos_region.shape[0]] = 1.0
+            labels = torch.cat(label_list, dim=0).to(logits)
 
             all_logits.append(logits)
             all_labels.append(labels)
+
         logits = torch.cat(all_logits)
         labels = torch.cat(all_labels)
         loss_per = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
@@ -299,8 +212,7 @@ class ReferringCriterion(nn.Module):
         indices = self.matcher(query_masks, gt_masks_list)
 
         losses = {}
-        losses.update(self.loss_masks_refer(outputs, targets))
-        losses.update(self.loss_oracle_verification(outputs, targets))
+        losses.update(self.loss_oracle_verification(outputs, targets, indices))
         losses.update(self.loss_instance_masks(outputs, targets, indices))
         losses.update(self.loss_gate_matched(outputs, targets, indices))
 

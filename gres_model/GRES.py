@@ -84,16 +84,13 @@ class GRES(nn.Module):
         dice_weight = cfg.MODEL.MASK_FORMER.DICE_WEIGHT
         mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
         
-        weight_dict = {"loss_mask": 3.0,
-                       "loss_inst_matched_dice": 4.0,
+        weight_dict = {"loss_inst_matched_dice": 4.0,
                        "loss_inst_matched_bce": 2.0, 
                        "loss_gate_matched": 2.0,
                        "loss_oracle_verify": 2.0,
-                       "loss_empty_suppress": 1.0,
-                       "loss_unmatched_suppress": 0.5
                        }
 
-        losses = ["masks"]
+        losses = []
 
         matcher = HungarianMatcher(cost_bce=2.0, cost_dice=5.0)
 
@@ -214,8 +211,6 @@ class GRES(nn.Module):
                     "empty": is_empty,
                     "candidate_masks": padded_candidate_masks,
                 }
-            if data_per_image["gt_mask_merged"] is not None:
-                target_dict["gt_mask_merged"] = data_per_image["gt_mask_merged"].to(self.device)
 
             new_targets.append(target_dict)
         return new_targets

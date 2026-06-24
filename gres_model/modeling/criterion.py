@@ -126,6 +126,38 @@ class ReferringCriterion(nn.Module):
             "loss_query_gate": loss_gate,
         }
 
+    def _resize_union_mask(self, masks, size, device):
+        if masks.shape[0] == 0:
+            return torch.zeros(size, dtype=torch.bool, device=device)
+
+        resized = F.interpolate(
+            masks.to(device).unsqueeze(1).float(),
+            size=size,
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(1)
+        return resized.max(dim=0).values > 0.5
+
+    def loss_refute(self, outputs, targets):
+        """Pixel-level refutation loss: candidate pixels are negative evidence."""
+        refute_logit = outputs["refute_logit"]  # [B, 1, H, W]
+        bs, _, h, w = refute_logit.shape
+
+        refute_targets = []
+        for b in range(bs):
+            target = targets[b]
+            target_union = self._resize_union_mask(target["masks"], (h, w), refute_logit.device)
+            candidate_masks = target.get("candidate_masks", target["masks"][:0])
+            candidate_union = self._resize_union_mask(candidate_masks, (h, w), refute_logit.device)
+            refute_targets.append((candidate_union & ~target_union).float())
+
+        refute_target = torch.stack(refute_targets, dim=0).unsqueeze(1)
+
+        return {
+            "loss_refute_bce": sigmoid_bce_loss(refute_logit.flatten(1), refute_target.flatten(1)),
+            "loss_refute_dice": dice_loss(refute_logit.flatten(1), refute_target.flatten(1)),
+        }
+
     def forward(self, outputs, targets):
         # Compute Hungarian matching once, then reuse the same assignment in
         # all query-level losses that need it.
@@ -136,5 +168,6 @@ class ReferringCriterion(nn.Module):
         losses = {}
         losses.update(self.loss_instance_masks(outputs, targets, indices))
         losses.update(self.loss_query_gate(outputs, targets, indices))
+        losses.update(self.loss_refute(outputs, targets))
 
         return losses

@@ -23,6 +23,31 @@ def build_transformer_decoder(cfg, in_channels, mask_classification=True):
     return TRANSFORMER_DECODER_REGISTRY.get(name)(cfg, in_channels, mask_classification)
 
 
+class RefutationHead(nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.film = Linear(hidden_dim, hidden_dim * 2)
+        self.conv = nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1)
+        self.head = nn.Conv2d(hidden_dim, 1, kernel_size=1)
+
+        nn.init.xavier_uniform_(self.film.weight)
+        nn.init.constant_(self.film.bias, 0)
+        nn.init.xavier_uniform_(self.conv.weight)
+        nn.init.constant_(self.conv.bias, 0)
+        nn.init.xavier_uniform_(self.head.weight)
+        nn.init.constant_(self.head.bias, 0)
+
+    def forward(self, mask_features, proj_lang_content, content_padding_mask):
+        valid = (~content_padding_mask).to(proj_lang_content)
+        denom = valid.sum(dim=1, keepdim=True).clamp(min=1.0)
+        sent_feat = (proj_lang_content * valid[:, :, None]).sum(dim=1) / denom
+
+        gamma, beta = self.film(sent_feat).chunk(2, dim=-1)
+        conditioned = (1 + gamma[:, :, None, None]) * mask_features + beta[:, :, None, None]
+        refute_logit = self.head(F.relu(self.conv(conditioned), inplace=True))
+        return refute_logit, refute_logit.sigmoid()
+
+
 @TRANSFORMER_DECODER_REGISTRY.register()
 class MultiScaleMaskedReferringDecoder(nn.Module):
 
@@ -180,6 +205,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.text_norm = nn.LayerNorm(hidden_dim)
         self.query_text_embed = MLP(hidden_dim, hidden_dim, hidden_dim, 3)
         self.query_gate = MLP(hidden_dim, hidden_dim, 1, 2)
+        self.refute_head = RefutationHead(hidden_dim)
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -223,6 +249,11 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         content_padding_mask = self.get_content_padding_mask(lang_padding_mask)
         proj_lang_feat = self.lang_proj(lang_feat.permute(2, 0, 1))
         proj_lang_content = proj_lang_feat.permute(1, 0, 2)
+        refute_logit, refute_field = self.refute_head(
+            mask_features,
+            proj_lang_content,
+            content_padding_mask,
+        )
 
         # ReLA is applied multiple times for perfromance
         for decoder_round in range(self.num_decoder_rounds):
@@ -280,6 +311,8 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             'mask_features': mask_features,
             'lang_content': proj_lang_content,
             'content_padding_mask': content_padding_mask,
+            'refute_logit': refute_logit,
+            'refute_field': refute_field,
         }
         return out
 

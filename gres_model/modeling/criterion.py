@@ -1,25 +1,8 @@
-import logging
-
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from ..utils.misc import nested_tensor_from_tensor_list
-
-
-def refer_ce_loss(
-        inputs: torch.Tensor,
-        targets: torch.Tensor,
-        weight: torch.Tensor):
-
-    loss = F.cross_entropy(inputs, targets, weight=weight)
-
-    return loss
-
-
-refer_ce_loss_jit = torch.jit.script(
-    refer_ce_loss
-)  # type: torch.jit.ScriptModule
 
 
 def sigmoid_bce_loss(
@@ -89,13 +72,10 @@ class ReferringCriterion(nn.Module):
 
     def loss_masks_refer(self, outputs, targets):
         src_masks = outputs["final_masks"]
-        src_nt_label = outputs["nt_label"]
 
         masks = [t["gt_mask_merged"] for t in targets]
         target_masks, valid = nested_tensor_from_tensor_list(masks).decompose()
         target_masks = target_masks.to(src_masks)
-
-        target_nts = torch.stack([t["empty"] for t in targets])
 
         h, w = target_masks.shape[-2:]
         src_masks = F.interpolate(src_masks, (h, w), mode='bilinear', align_corners=False)
@@ -111,12 +91,8 @@ class ReferringCriterion(nn.Module):
         pixel_weight = target_masks_float * weight[1] + (1 - target_masks_float) * weight[0]
         loss_final_mask = (loss_final_mask * pixel_weight).sum() / pixel_weight.sum().clamp(min=1.0)
 
-        loss_mask = \
-            loss_final_mask + \
-            refer_ce_loss_jit(src_nt_label, target_nts, weight) * 0.1
-
         losses = {
-            "loss_mask": loss_mask,
+            "loss_mask": loss_final_mask,
         }
 
         del src_masks

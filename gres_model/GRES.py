@@ -95,7 +95,7 @@ class GRES(nn.Module):
 
         losses = ["masks"]
 
-        matcher = HungarianMatcher(cost_bce=2.0, cost_dice=5.0)
+        matcher = HungarianMatcher(cost_class=2.0, cost_bce=2.0, cost_dice=5.0)
 
         criterion = ReferringCriterion(
             weight_dict=weight_dict,

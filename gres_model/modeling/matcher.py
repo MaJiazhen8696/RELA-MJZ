@@ -8,23 +8,26 @@ class HungarianMatcher(nn.Module):
     """Hungarian matcher for instance-level mask assignment.
 
     Computes a cost matrix from predicted query masks and ground-truth
-    instance masks using a combination of sigmoid BCE and Dice costs,
-    then solves the optimal bipartite matching with the Hungarian algorithm.
+    instance masks using a combination of query class, sigmoid BCE, and Dice
+    costs, then solves the optimal bipartite matching with the Hungarian
+    algorithm.
     """
 
-    def __init__(self, cost_bce: float = 2.0, cost_dice: float = 5.0):
+    def __init__(self, cost_class: float = 2.0, cost_bce: float = 2.0, cost_dice: float = 5.0):
         """
         Args:
+            cost_class: relative weight of positive query class probability.
             cost_bce:  relative weight of sigmoid BCE in the cost matrix.
             cost_dice: relative weight of Dice in the cost matrix.
         """
         super().__init__()
+        self.cost_class = cost_class
         self.cost_bce = cost_bce
         self.cost_dice = cost_dice
-        assert cost_bce > 0 or cost_dice > 0, "at least one cost must be > 0"
+        assert cost_class > 0 or cost_bce > 0 or cost_dice > 0, "at least one cost must be > 0"
 
     @torch.no_grad()
-    def forward(self, pred_masks, gt_masks_list):
+    def forward(self, pred_masks, gt_masks_list, pred_logits):
         """Compute optimal query-to-GT matching for every sample in the batch.
 
         Args:
@@ -32,6 +35,8 @@ class HungarianMatcher(nn.Module):
             gt_masks_list: list of length B, each element is a Tensor of
                            shape [N_i, H_gt, W_gt] (binary GT instance masks).
                            N_i can be 0 for no-target samples.
+            pred_logits:   [B, Q] query class logits. Higher logits indicate a
+                           query is more likely to be a target.
 
         Returns:
             list of tuples ``(matched_pred_indices, matched_gt_indices)`` of
@@ -67,6 +72,9 @@ class HungarianMatcher(nn.Module):
                 pred_flat = pred.flatten(1)       # [Q, hw]
                 gt_flat = gt_resized.flatten(1)   # [N_i, hw]
 
+                # --- Query class cost ---
+                cost_class = -pred_logits[b].float().sigmoid()[:, None].expand(-1, n_gt)
+
                 # --- Sigmoid BCE cost ---
                 pred_sigmoid = pred_flat.sigmoid()  # [Q, hw]
                 pos_cost = F.binary_cross_entropy_with_logits(
@@ -85,7 +93,11 @@ class HungarianMatcher(nn.Module):
                 cost_dice = 1 - (numerator + 1) / (denominator + 1)  # [Q, N_i]
 
                 # Combined cost
-                cost = self.cost_bce * cost_bce + self.cost_dice * cost_dice  # [Q, N_i]
+                cost = (
+                    self.cost_class * cost_class
+                    + self.cost_bce * cost_bce
+                    + self.cost_dice * cost_dice
+                )  # [Q, N_i]
 
                 # Solve with Hungarian algorithm
                 row_ind, col_ind = linear_sum_assignment(cost.cpu().numpy())

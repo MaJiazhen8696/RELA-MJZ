@@ -271,8 +271,9 @@ class ReferringCriterion(nn.Module):
         # Compute Hungarian matching once, then reuse the same assignment in
         # all query-level losses that need it.
         query_masks = outputs["query_masks"]
+        query_gate_logits = outputs["query_gate_logits"]
         gt_masks_list = [t["masks"] for t in targets]
-        indices = self.matcher(query_masks, gt_masks_list)
+        indices = self.matcher(query_masks, gt_masks_list, query_gate_logits)
 
         losses = {}
         losses.update(self.loss_masks_refer(outputs, targets))

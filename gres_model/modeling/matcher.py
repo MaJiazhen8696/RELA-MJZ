@@ -12,19 +12,27 @@ class HungarianMatcher(nn.Module):
     then solves the optimal bipartite matching with the Hungarian algorithm.
     """
 
-    def __init__(self, cost_bce: float = 2.0, cost_dice: float = 5.0):
+    def __init__(self, cost_bce: float = 2.0, cost_dice: float = 5.0, cost_gate: float = 2.0):
         """
         Args:
             cost_bce:  relative weight of sigmoid BCE in the cost matrix.
             cost_dice: relative weight of Dice in the cost matrix.
+            cost_gate: relative weight of the per-query gate (referent-ness)
+                       probability.  Couples the gate into the assignment
+                       (Mask2Former-style class cost) so the matched query is the
+                       one with both a good mask AND a high gate.  This is what
+                       lets the gate specialize: without it the assignment is
+                       purely mask-driven and the gate has no stable target,
+                       collapsing to "all queries on".
         """
         super().__init__()
         self.cost_bce = cost_bce
         self.cost_dice = cost_dice
+        self.cost_gate = cost_gate
         assert cost_bce > 0 or cost_dice > 0, "at least one cost must be > 0"
 
     @torch.no_grad()
-    def forward(self, pred_masks, gt_masks_list):
+    def forward(self, pred_masks, gt_masks_list, gate_logits=None):
         """Compute optimal query-to-GT matching for every sample in the batch.
 
         Args:
@@ -32,6 +40,10 @@ class HungarianMatcher(nn.Module):
             gt_masks_list: list of length B, each element is a Tensor of
                            shape [N_i, H_gt, W_gt] (binary GT instance masks).
                            N_i can be 0 for no-target samples.
+            gate_logits:   [B, Q] per-query gate logits (optional).  When given
+                           (and cost_gate > 0), a class-style cost
+                           ``-sigmoid(gate)`` is added so the assignment prefers
+                           high-gate queries.
 
         Returns:
             list of tuples ``(matched_pred_indices, matched_gt_indices)`` of
@@ -86,6 +98,13 @@ class HungarianMatcher(nn.Module):
 
                 # Combined cost
                 cost = self.cost_bce * cost_bce + self.cost_dice * cost_dice  # [Q, N_i]
+
+                # --- Gate cost (Mask2Former-style class cost) ---
+                # All GT instances are "referent" (binary foreground), so the
+                # gate cost depends only on the query: prefer high-gate queries.
+                if gate_logits is not None and self.cost_gate > 0:
+                    gate_prob = gate_logits[b].float().sigmoid()       # [Q]
+                    cost = cost + self.cost_gate * (-gate_prob[:, None])  # [Q, 1] -> [Q, N_i]
 
                 # Solve with Hungarian algorithm
                 row_ind, col_ind = linear_sum_assignment(cost.cpu().numpy())

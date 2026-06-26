@@ -163,7 +163,7 @@ class ReferringCriterion(nn.Module):
         # all query-level losses that need it.
         query_masks = outputs["query_masks"]
         gt_masks_list = [t["masks"] for t in targets]
-        indices = self.matcher(query_masks, gt_masks_list)
+        indices = self.matcher(query_masks, gt_masks_list, outputs.get("query_gate_logits"))
 
         losses = {}
         losses.update(self.loss_instance_masks(outputs, targets, indices))

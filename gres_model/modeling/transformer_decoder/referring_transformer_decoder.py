@@ -23,48 +23,6 @@ def build_transformer_decoder(cfg, in_channels, mask_classification=True):
     return TRANSFORMER_DECODER_REGISTRY.get(name)(cfg, in_channels, mask_classification)
 
 
-class InstanceTextVerificationHead(nn.Module):
-    def __init__(self, hidden_dim):
-        super().__init__()
-        self.region_proj = Linear(hidden_dim, hidden_dim)
-        self.token_proj = Linear(hidden_dim, hidden_dim)
-        self.region_norm = nn.LayerNorm(hidden_dim)
-        self.token_norm = nn.LayerNorm(hidden_dim)
-        self.fuse_mlp = nn.Sequential(
-            Linear(hidden_dim * 4, hidden_dim),
-            nn.ReLU(inplace=True),
-            Linear(hidden_dim, hidden_dim),
-            nn.ReLU(inplace=True),
-            Linear(hidden_dim, 1),
-        )
-
-        nn.init.xavier_uniform_(self.region_proj.weight)
-        nn.init.xavier_uniform_(self.token_proj.weight)
-        for layer in self.fuse_mlp:
-            if isinstance(layer, Linear):
-                nn.init.xavier_uniform_(layer.weight)
-                nn.init.constant_(layer.bias, 0)
-
-    def forward(self, region_feats, text_feats):
-        """
-        Args:
-            region_feats: [B, N, C]
-            text_feats:   [B, N, C]
-        """
-        region = self.region_norm(self.region_proj(region_feats))
-        text = self.token_norm(self.token_proj(text_feats))
-        fused = torch.cat(
-            [
-                region,
-                text,
-                region * text,
-                torch.abs(region - text),
-            ],
-            dim=-1,
-        )
-        return self.fuse_mlp(fused).squeeze(-1)
-
-
 @TRANSFORMER_DECODER_REGISTRY.register()
 class MultiScaleMaskedReferringDecoder(nn.Module):
 
@@ -221,7 +179,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
         self.text_norm = nn.LayerNorm(hidden_dim)
         self.query_text_embed = MLP(hidden_dim, hidden_dim, hidden_dim, 3)
-        self.verification_head = InstanceTextVerificationHead(hidden_dim)
+        self.query_gate = Linear(hidden_dim, 2)
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -309,22 +267,13 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 )
                 query_content = self.query_visual_ffn_layers[decoder_round](query_content)
 
-        query_text_logits = self.forward_text_heads(query_content, proj_lang_content, content_padding_mask)
-        query_text_feat = self.pool_semantic_features(query_text_logits, proj_lang_content)
-        query_region = self.pool_visual_features(query_mask, mask_features)
-
-        query_gate_logits = self.verification_head(
-            query_region,
-            query_text_feat,
+        query_gate_cls_logits = self.query_gate(
+            self.decoder_norm(query_content).transpose(0, 1)
         )
+        query_gate_logits = query_gate_cls_logits[..., 1] - query_gate_cls_logits[..., 0]
         out = {
             'query_masks': query_mask,
             'query_gate_logits': query_gate_logits,
-            'query_text_logits': query_text_logits,
-            'query_text_feats': query_text_feat,
-            'mask_features': mask_features,
-            'lang_content': proj_lang_content,
-            'content_padding_mask': content_padding_mask,
         }
         return out
 

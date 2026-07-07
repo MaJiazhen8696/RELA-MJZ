@@ -79,26 +79,16 @@ class GRES(nn.Module):
         text_encoder = BertModel.from_pretrained(cfg.REFERRING.BERT_TYPE)
         text_encoder.pooler = None
 
-        # loss weights
-        class_weight = cfg.MODEL.MASK_FORMER.CLASS_WEIGHT
-        dice_weight = cfg.MODEL.MASK_FORMER.DICE_WEIGHT
-        mask_weight = cfg.MODEL.MASK_FORMER.MASK_WEIGHT
-        
         weight_dict = {"loss_inst_matched_dice": 4.0,
                        "loss_inst_matched_bce": 2.0, 
                        "loss_gate_matched": 2.0,
-                       "loss_oracle_verify": 2.0,
                        }
 
-        losses = []
-
-        matcher = HungarianMatcher(cost_bce=2.0, cost_dice=5.0)
+        matcher = HungarianMatcher(cost_bce=5.0, cost_dice=5.0, cost_class=2.0)
 
         criterion = ReferringCriterion(
             weight_dict=weight_dict,
-            losses=losses,
             matcher=matcher,
-            verification_head=sem_seg_head.predictor.verification_head,
         )
 
         return {

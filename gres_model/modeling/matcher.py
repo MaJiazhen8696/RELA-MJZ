@@ -7,10 +7,10 @@ from ..utils.point_features import point_sample
 
 
 class HungarianMatcher(nn.Module):
-    def __init__(self, cost_bce: float = 5.0, cost_dice: float = 5.0, cost_class: float = 2.0, num_points: int = 12544):
+    def __init__(self, cost_bce: float = 5.0, cost_dice: float = 5.0, cost_class: float = 2.0, num_points: int = 19600):
         super().__init__()
-        self.cost_bce = cost_bce
-        self.cost_dice = cost_dice
+        self.cost_bce   = cost_bce
+        self.cost_dice  = cost_dice
         self.cost_class = cost_class
         self.num_points = num_points
 
@@ -41,22 +41,10 @@ class HungarianMatcher(nn.Module):
                     point_coords.repeat(num_queries, 1, 1),
                     align_corners=False,
                 ).squeeze(1)
-                gt_points = point_sample(
-                    gt[:, None],
-                    point_coords.repeat(n_gt, 1, 1),
-                    align_corners=False,
-                ).squeeze(1)
+                gt_points = point_sample(gt[:, None], point_coords.repeat(n_gt, 1, 1), align_corners=False).squeeze(1)
 
-                pos_cost = F.binary_cross_entropy_with_logits(
-                    pred_points,
-                    torch.ones_like(pred_points),
-                    reduction="none",
-                )
-                neg_cost = F.binary_cross_entropy_with_logits(
-                    pred_points,
-                    torch.zeros_like(pred_points),
-                    reduction="none",
-                )
+                pos_cost = F.binary_cross_entropy_with_logits(pred_points, torch.ones_like(pred_points), reduction="none")
+                neg_cost = F.binary_cross_entropy_with_logits(pred_points, torch.zeros_like(pred_points), reduction="none")
                 cost_bce = (
                     torch.einsum("qp,np->qn", pos_cost, gt_points)
                     + torch.einsum("qp,np->qn", neg_cost, 1 - gt_points)

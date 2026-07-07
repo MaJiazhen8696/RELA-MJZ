@@ -207,7 +207,7 @@ class GRES(nn.Module):
 
     def refer_inference(self, query_masks, query_gate_logits):
         gate = query_gate_logits.sigmoid()
-        tau = 0.5
+        tau = 0.7
         gate_max = gate.max()
 
         if gate_max < tau:

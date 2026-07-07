@@ -1,21 +1,11 @@
 import torch
 from torch.nn import functional as F
 
-
 def point_sample(input, point_coords, **kwargs):
-    if point_coords.dim() == 3:
-        point_coords = point_coords.unsqueeze(2)
-        return F.grid_sample(input, 2.0 * point_coords - 1.0, **kwargs).squeeze(3)
-    return F.grid_sample(input, 2.0 * point_coords - 1.0, **kwargs)
+    point_coords = point_coords.unsqueeze(2)
+    return F.grid_sample(input, 2.0 * point_coords - 1.0, **kwargs).squeeze(3)
 
-
-def get_uncertain_point_coords_with_randomness(
-    coarse_logits,
-    uncertainty_func,
-    num_points,
-    oversample_ratio,
-    importance_sample_ratio,
-):
+def get_uncertain_point_coords_with_randomness(coarse_logits, uncertainty_func, num_points, oversample_ratio, importance_sample_ratio):
     num_boxes = coarse_logits.shape[0]
     num_sampled = int(num_points * oversample_ratio)
     num_uncertain_points = int(num_points * importance_sample_ratio)

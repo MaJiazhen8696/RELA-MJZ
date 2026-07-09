@@ -126,4 +126,4 @@ def add_refcoco_config(cfg):
 
     cfg.REFERRING = CN()
     cfg.REFERRING.BERT_TYPE = "bert-base-uncased"
-    cfg.REFERRING.MAX_TOKENS = 20
+    cfg.REFERRING.MAX_TOKENS = 32

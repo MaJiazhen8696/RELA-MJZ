@@ -15,6 +15,37 @@ TRANSFORMER_DECODER_REGISTRY.__doc__ = """
 Registry for transformer module.
 """
 
+
+def _build_text_cross_attention(d_model, nhead, dropout, normalize_before):
+    """Build text cross-attention with a learnable null key and zero value.
+
+    PyTorch's ``bias_k``/``bias_v`` are appended after the K/V projections, so
+    they implement one extra attention slot without adding a real text token.
+    The key is learnable per head (stored as head slices of ``embed_dim``), while
+    the corresponding value is fixed to zero. This lets a query assign unused
+    softmax mass to a null slot instead of forcing a real text token to become
+    an attention sink.
+    """
+    layer = CrossAttentionLayer(
+        d_model=d_model,
+        nhead=nhead,
+        dropout=dropout,
+        normalize_before=normalize_before,
+    )
+    mha = layer.multihead_attn
+    mha.bias_k = nn.Parameter(torch.empty(1, 1, d_model))
+    nn.init.xavier_normal_(mha.bias_k)
+    mha.bias_v = nn.Parameter(torch.zeros(1, 1, d_model), requires_grad=False)
+    return layer
+
+
+def _drop_null_attention(attn_weights):
+    """Remove the synthetic null slot from an attention map used downstream."""
+    real_token_weights = attn_weights[..., :-1]
+    normalizer = real_token_weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+    return real_token_weights / normalizer
+
+
 def build_transformer_decoder(cfg, in_channels, mask_classification=True):
     """
     Build a instance embedding branch from `cfg.MODEL.INS_EMBED_HEAD.NAME`.
@@ -183,15 +214,15 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.query_pos = nn.Embedding(num_queries, hidden_dim)
         
         self.lang_proj = Linear(768, hidden_dim, False)
-        self.initial_query_lang_att = CrossAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
+        self.initial_query_lang_att = _build_text_cross_attention(
+            d_model=hidden_dim,
+            nhead=nheads,
+            dropout=0.0,
+            normalize_before=pre_norm,
+        )
         self.query_lang_att_layers = nn.ModuleList(
             [
-                CrossAttentionLayer(
+                _build_text_cross_attention(
                     d_model=hidden_dim,
                     nhead=nheads,
                     dropout=0.0,
@@ -271,6 +302,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 memory_key_padding_mask=lang_padding_mask,
                 query_pos=query_pos,
             )
+            # The last column belongs to the synthetic null K/V slot. Exclude it
+            # before using the map as a prior over actual language tokens.
+            lang_attn_weights = _drop_null_attention(lang_attn_weights)
             query_mask, attn_mask = self.forward_mask_heads(
                 query_content, mask_features, attn_mask_target_size=size_list[0])
 

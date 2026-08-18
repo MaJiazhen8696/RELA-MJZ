@@ -13,3 +13,4 @@ __pycache__
 /detectron2
 /TMP
 /scripts
+/model

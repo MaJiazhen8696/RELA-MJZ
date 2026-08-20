@@ -5,7 +5,7 @@
 OUTPUT_DIR="results/BIND-8-18-base"
 EX_CONTENT="
 Swin-Base test
-4 GPU 使用本地 BERT 和 Swin 预训练权重"
+"
 
 mkdir -p "${OUTPUT_DIR}"
 printf '%s\n' "${EX_CONTENT}" > "${OUTPUT_DIR}/EX"

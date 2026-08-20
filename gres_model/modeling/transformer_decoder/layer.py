@@ -1,5 +1,6 @@
 from typing import Optional
 
+import torch
 from torch import Tensor
 from torch import nn
 from torch.nn import functional as F
@@ -124,6 +125,30 @@ class CrossAttentionLayer(nn.Module):
                                     memory_key_padding_mask, pos, query_pos)
         return self.forward_post(tgt, memory, memory_mask,
                                  memory_key_padding_mask, pos, query_pos)
+
+
+class HardGumbelCrossAttentionLayer(nn.Module):
+
+    def __init__(self, d_model, tau=1.0):
+        super().__init__()
+        self.query_proj = nn.Linear(d_model, d_model, bias=False)
+        self.key_proj = nn.Linear(d_model, d_model, bias=False)
+        self.value_proj = nn.Linear(d_model, d_model, bias=False)
+        self.output_proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+        self.scale = d_model ** -0.5
+        self.tau = tau
+
+    def forward(self, tgt, memory, pos, query_pos):
+        query = self.query_proj(tgt + query_pos).transpose(0, 1)
+        key = self.key_proj(memory + pos).transpose(0, 1)
+        value = self.value_proj(memory).transpose(0, 1)
+        similarity = torch.einsum("bqc,bpc->bqp", query, key) * self.scale
+        assignment = F.gumbel_softmax( similarity.float(), tau=self.tau, hard=True, dim=1 )
+        weights = assignment / assignment.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        assigned_value = torch.einsum("bqp,bpc->bqc", weights.to(value), value)
+        assigned_value = self.output_proj(assigned_value).transpose(0, 1)
+        return self.norm(tgt + assigned_value), similarity
 
 
 class FFNLayer(nn.Module):

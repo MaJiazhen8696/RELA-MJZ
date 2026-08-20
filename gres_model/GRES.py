@@ -79,9 +79,12 @@ class GRES(nn.Module):
         text_encoder = BertModel.from_pretrained(cfg.REFERRING.BERT_TYPE)
         text_encoder.pooler = None
 
-        weight_dict = {"loss_inst_matched_dice": 4.0,
-                       "loss_inst_matched_bce": 2.0, 
+        weight_dict = {"loss_inst_dice": 4.0,
+                       "loss_inst_bce": 2.0,
+                       "loss_aux_dice": 1.0,
+                       "loss_aux_bce": 0.5,
                        "loss_gate_matched": 2.0,
+                       "loss_assign": 0.5,
                        }
 
         matcher = HungarianMatcher(cost_bce=5.0, cost_dice=5.0, cost_class=2.0)
@@ -206,6 +209,9 @@ class GRES(nn.Module):
         return new_targets
 
     def refer_inference(self, query_masks, query_gate_logits):
+        query_masks = query_masks[1:]
+        query_gate_logits = query_gate_logits[1:]
+
         gate = query_gate_logits.sigmoid()
         tau = 0.5
         gate_max = gate.max()

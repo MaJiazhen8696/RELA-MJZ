@@ -1,13 +1,12 @@
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
 from detectron2.utils.registry import Registry
 
-from .layer import CrossAttentionLayer, FFNLayer, MLP, SelfAttentionLayer
+from .layer import CrossAttentionLayer, FFNLayer, HardGumbelCrossAttentionLayer, MLP, SelfAttentionLayer
 from .position_encoding import PositionEmbeddingSine
 
 TRANSFORMER_DECODER_REGISTRY = Registry("TRANSFORMER_MODULE")
@@ -53,7 +52,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.pe_layer = PositionEmbeddingSine(N_steps, normalize=True)
         
         # define Transformer decoder here
-        self.num_heads = nheads
         self.num_decoder_rounds = 3
         self.num_feature_levels = 3
         self.query_self_attn_layers = nn.ModuleList()
@@ -77,12 +75,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             self.visual_cross_attn_layers.append(
                 nn.ModuleList(
                     [
-                        CrossAttentionLayer(
-                            d_model=hidden_dim,
-                            nhead=nheads,
-                            dropout=0.0,
-                            normalize_before=pre_norm,
-                        )
+                        HardGumbelCrossAttentionLayer(hidden_dim)
                         for _ in range(self.num_feature_levels)
                     ]
                 )
@@ -102,67 +95,20 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 )
             )
 
-        self.decoder_norm = nn.LayerNorm(hidden_dim)
+        self.decoder_norm = nn.ModuleList(
+            [nn.LayerNorm(hidden_dim) for _ in range(self.num_feature_levels)]
+        )
 
         self.num_queries = num_queries
         self.query_content = nn.Embedding(num_queries, hidden_dim)
         self.query_pos = nn.Embedding(num_queries, hidden_dim)
         
         self.lang_proj = Linear(768, hidden_dim, False)
-        self.query_lang_att_layers = nn.ModuleList(
-            [
-                CrossAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
-                for _ in range(self.num_decoder_rounds)
-            ]
-        )
-        self.query_text_self_attn_layers = nn.ModuleList(
-            [
-                SelfAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
-                for _ in range(self.num_decoder_rounds)
-            ]
-        )
-        self.query_text_ffn_layers = nn.ModuleList(
-            [
-                FFNLayer(
-                    d_model=hidden_dim,
-                    dim_feedforward=dim_feedforward,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
-                for _ in range(self.num_decoder_rounds)
-            ]
-        )
-        self.query_visual_self_attn_layers = nn.ModuleList(
-            [
-                SelfAttentionLayer(
-                    d_model=hidden_dim,
-                    nhead=nheads,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
-                for _ in range(self.num_decoder_rounds - 1)
-            ]
-        )
-        self.query_visual_ffn_layers = nn.ModuleList(
-            [
-                FFNLayer(
-                    d_model=hidden_dim,
-                    dim_feedforward=dim_feedforward,
-                    dropout=0.0,
-                    normalize_before=pre_norm,
-                )
-                for _ in range(self.num_decoder_rounds - 1)
-            ]
+        self.query_lang_att_layer = CrossAttentionLayer(
+            d_model=hidden_dim,
+            nhead=nheads,
+            dropout=0.0,
+            normalize_before=pre_norm,
         )
 
         self.level_embed = nn.Embedding(self.num_feature_levels, hidden_dim)
@@ -175,11 +121,21 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 self.input_proj.append(nn.Sequential())
         nn.init.xavier_uniform_(self.lang_proj.weight)
 
-        # prediction heads
-        self.mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
-        self.text_norm = nn.LayerNorm(hidden_dim)
-        self.query_text_embed = MLP(hidden_dim, hidden_dim, hidden_dim, 3)
-        self.query_gate = Linear(hidden_dim, 2)
+        self.mask_embed = nn.ModuleList(
+            [
+                MLP(hidden_dim, hidden_dim, hidden_dim, 3)
+                for _ in range(self.num_feature_levels)
+            ]
+        )
+        self.route_mlp = MLP(
+            self.num_feature_levels * hidden_dim,
+            self.num_feature_levels * hidden_dim,
+            self.num_feature_levels * hidden_dim,
+            2,
+        )
+        self.final_norm = nn.LayerNorm(hidden_dim)
+        self.final_mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
+        self.query_gate = MLP(hidden_dim, hidden_dim, 1, 3)
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -194,7 +150,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["dim_feedforward"] = cfg.MODEL.MASK_FORMER.DIM_FEEDFORWARD
         ret["pre_norm"] = cfg.MODEL.MASK_FORMER.PRE_NORM
         ret["enforce_input_project"] = cfg.MODEL.MASK_FORMER.ENFORCE_INPUT_PROJ
-
         ret["mask_dim"] = cfg.MODEL.SEM_SEG_HEAD.MASK_DIM
 
         return ret
@@ -215,107 +170,79 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         _, bs, _ = src[0].shape
 
+        query_feats = []
+        query_masks_list = []
+        query_assign_list = []
+        self_attn_mask = torch.zeros(self.num_queries, self.num_queries, dtype=torch.bool, device=src[0].device)
+        self_attn_mask[1:, 0] = True
+
+
+
+        ##################################################################################
+
         # QxNxC
         query_pos = self.query_pos.weight.unsqueeze(1).repeat(1, bs, 1)
         query_content = self.query_content.weight.unsqueeze(1).repeat(1, bs, 1)
 
         lang_padding_mask = ~lang_mask.squeeze(-1).bool()
-        content_padding_mask = self.get_content_padding_mask(lang_padding_mask)
-        proj_lang_feat = self.lang_proj(lang_feat.permute(2, 0, 1))
-        proj_lang_content = proj_lang_feat.permute(1, 0, 2)
+        proj_lang_feat = self.lang_proj(lang_feat.permute(0, 2, 1))
+        
+        query_content, _ = self.query_lang_att_layer(
+            query_content,
+            proj_lang_feat.permute(1, 0, 2),
+            memory_key_padding_mask=lang_padding_mask,
+            query_pos=query_pos,
+        )
 
-        # ReLA is applied multiple times for perfromance
-        for decoder_round in range(self.num_decoder_rounds):
-            query_content, _ = self.query_lang_att_layers[decoder_round](
-                query_content,
-                proj_lang_feat,
-                memory_key_padding_mask=lang_padding_mask,
-                query_pos=query_pos,
-            )
-            query_text_logits = self.forward_text_heads(query_content, proj_lang_content, content_padding_mask)
-            query_text_feat = self.pool_semantic_features(query_text_logits, proj_lang_content)
-            query_content = self.query_text_self_attn_layers[decoder_round](
-                query_content,
-                query_pos=query_text_feat.transpose(0, 1),
-            )
-            query_content = self.query_text_ffn_layers[decoder_round](query_content)
-            query_mask, attn_mask = self.forward_mask_heads(query_content, mask_features, attn_mask_target_size=size_list[0])
+        ##################################################################################
 
-            for level_index in range(self.num_feature_levels):
-                next_level_index = (level_index + 1) % self.num_feature_levels
-                attn_mask[torch.where(attn_mask.sum(-1) == attn_mask.shape[-1])] = False
-
+        for level_index in range(self.num_feature_levels):
+            for decoder_round in range(self.num_decoder_rounds):
                 # cross-attention of regions and vision features
-                query_content, _ = self.visual_cross_attn_layers[decoder_round][level_index](
+
+                query_content, query_assign = self.visual_cross_attn_layers[decoder_round][level_index](
                     query_content, src[level_index],
-                    memory_mask=attn_mask,
                     pos=pos[level_index], query_pos=query_pos
                 )
+
                 query_content = self.query_self_attn_layers[decoder_round][level_index](
                     query_content,
+                    tgt_mask=self_attn_mask,
                     query_pos=query_pos,
                 )
+
                 query_content = self.ffn_layers[decoder_round][level_index](query_content)
-                query_mask, attn_mask = self.forward_mask_heads(
-                    query_content, mask_features, attn_mask_target_size=size_list[next_level_index])
 
-            if decoder_round < self.num_decoder_rounds - 1:
-                query_visual_feat = self.pool_visual_features(query_mask, mask_features).to(query_content)
-                query_content = self.query_visual_self_attn_layers[decoder_round](
-                    query_content,
-                    query_pos=query_visual_feat.transpose(0, 1),
-                )
-                query_content = self.query_visual_ffn_layers[decoder_round](query_content)
+            query_feats.append(query_content)
+            query_assign_list.append( query_assign.reshape(bs, self.num_queries, *size_list[level_index]) )
+            query_masks_list.append( self.forward_mask_heads(query_content, src[level_index], size_list[level_index], level_index,) )
 
-        query_gate_cls_logits = self.query_gate(
-            self.decoder_norm(query_content).transpose(0, 1)
-        )
-        query_gate_logits = query_gate_cls_logits[..., 1] - query_gate_cls_logits[..., 0]
+
+        ##################################################################################
+
+
+        qs = torch.stack([query_feat.transpose(0, 1) for query_feat in query_feats], dim=2)
+        route_logits = self.route_mlp( qs.flatten(2) ).reshape(bs, self.num_queries, self.num_feature_levels, -1)
+        route_weights = route_logits.softmax(dim=2)
+        q_fused = self.final_norm((route_weights * qs).sum(dim=2))
+        final_mask_embed = self.final_mask_embed(q_fused)
+        final_masks = torch.einsum("bqc,bchw->bqhw", final_mask_embed, mask_features)
+
+        ##################################################################################
+        
+        query_gate_logits = self.query_gate(q_fused).squeeze(-1)
+
+        ##################################################################################
         out = {
-            'query_masks': query_mask,
+            'query_masks': final_masks,
+            'aux_query_masks': query_masks_list,
+            'query_assign': query_assign_list,
             'query_gate_logits': query_gate_logits,
         }
         return out
 
-    def get_content_padding_mask(self, lang_padding_mask):
-        content_padding_mask = lang_padding_mask.clone()
-        content_padding_mask[:, 0] = True
-        sep_idx = (~lang_padding_mask).long().sum(dim=1).sub(1).clamp(min=0)
-        content_padding_mask.scatter_(1, sep_idx[:, None], True)
-        return content_padding_mask
-
-    def forward_mask_heads(self, query_content, mask_features, attn_mask_target_size):
-        region_features = self.decoder_norm(query_content)
-        region_features = region_features.transpose(0, 1)
-
-        region_embed = self.mask_embed(region_features)
-        query_mask = torch.einsum("bqc,bchw->bqhw", region_embed, mask_features)
-
-        attn_mask = F.interpolate(query_mask, size=attn_mask_target_size, mode="bilinear", align_corners=False)
-        attn_mask = (attn_mask.sigmoid().flatten(2).unsqueeze(1).repeat(1, self.num_heads, 1, 1).flatten(0, 1) < 0.5).bool()
-        attn_mask = attn_mask.detach()
-
-        return query_mask, attn_mask
-
-    def forward_text_heads(self, query_content, proj_lang_content, token_padding_mask):
-        region_features = self.text_norm(query_content)
-        region_features = region_features.transpose(0, 1)
-
-        query_text_embed = self.query_text_embed(region_features)
-        query_text_logits = torch.einsum("bqc,blc->bql", query_text_embed, proj_lang_content)
-        query_text_logits = query_text_logits.masked_fill(token_padding_mask[:, None, :], -1e4)
-
-        return query_text_logits
-
-    def pool_semantic_features(self, query_text_logits, proj_lang_content):
-        query_text_weight = query_text_logits.float().softmax(dim=-1).to(proj_lang_content)
-        query_text_feat = torch.einsum("bql,blc->bqc", query_text_weight, proj_lang_content)
-
-        return query_text_feat
-
-    def pool_visual_features(self, query_mask, mask_features):
-        with torch.cuda.amp.autocast(enabled=False):
-            mask_weight = query_mask.float().sigmoid()
-            area = mask_weight.sum(dim=[-1, -2]).clamp(min=1.0).unsqueeze(-1)
-            query_region = torch.einsum("bqhw,bchw->bqc", mask_weight, mask_features.float() ) / area
-        return query_region
+    def forward_mask_heads(self, query_content, visual_features, mask_size, head_index):
+        region_features = self.decoder_norm[head_index](query_content).transpose(0, 1)
+        region_embed = self.mask_embed[head_index](region_features)
+        query_masks = torch.einsum("bqc,pbc->bqp", region_embed, visual_features)
+        return query_masks.reshape(query_masks.shape[0], self.num_queries, *mask_size)

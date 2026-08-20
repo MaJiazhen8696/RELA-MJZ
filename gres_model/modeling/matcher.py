@@ -64,7 +64,7 @@ class HungarianMatcher(nn.Module):
                     mode="bilinear", align_corners=False,
                 ).squeeze(1)  # [N_i, h, w]
 
-                pred = pred_masks_f32[b]  # [Q, h, w]
+                pred = pred_masks_f32[b][1:]  # [Q-1, h, w], query 0 is the bg query
 
                 # Flatten spatial dims: [Q, hw] and [N_i, hw]
                 pred_flat = pred.flatten(1)       # [Q, hw]
@@ -90,10 +90,11 @@ class HungarianMatcher(nn.Module):
                 # Combined cost
                 cost = self.cost_bce * cost_bce + self.cost_dice * cost_dice  # [Q, N_i]
 
-                # Solve with Hungarian algorithm
+                # Solve with Hungarian algorithm.  row_ind indexes into the
+                # query-0-excluded subset, so shift it back to global indices.
                 row_ind, col_ind = linear_sum_assignment(cost.cpu().numpy())
                 indices.append((
-                    torch.as_tensor(row_ind, dtype=torch.int64),
+                    torch.as_tensor(row_ind + 1, dtype=torch.int64),
                     torch.as_tensor(col_ind, dtype=torch.int64),
                 ))
 

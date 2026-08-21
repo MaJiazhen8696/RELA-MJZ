@@ -2,9 +2,10 @@
 # conda activate EX
 
 
-OUTPUT_DIR="results/BIND-8-18-base"
+OUTPUT_DIR="results/BIND-8-20-base"
 EX_CONTENT="
 Swin-Base test
+54c551ff5735ca94f1d89803912ea67636e3b65f
 "
 
 mkdir -p "${OUTPUT_DIR}"

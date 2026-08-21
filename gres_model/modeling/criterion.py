@@ -55,8 +55,8 @@ class ReferringCriterion(nn.Module):
     def loss_instance_masks(self, outputs, targets, indices):
         query_masks = outputs["query_masks"][:, 1:]
         bs, num_referent, h, w = query_masks.shape
-        mask_targets = torch.zeros_like(query_masks)
-        mask_weights = query_masks.new_full((bs, num_referent), 0.1)
+        mask_targets = torch.zeros_like(query_masks, dtype=torch.float32)
+        mask_weights = query_masks.new_full((bs, num_referent), 0.1, dtype=torch.float32)
 
         for b, (matched_pred_idx, matched_gt_idx) in enumerate(indices):
             if len(matched_pred_idx) == 0:
@@ -86,8 +86,8 @@ class ReferringCriterion(nn.Module):
         for level_weight, aux_masks in zip(level_weights, outputs["aux_query_masks"]):
             pred = aux_masks[:, 1:]
             bs, num_referent, h, w = pred.shape
-            mask_targets = torch.zeros_like(pred)
-            mask_weights = pred.new_full((bs, num_referent), 0.1)
+            mask_targets = torch.zeros_like(pred, dtype=torch.float32)
+            mask_weights = pred.new_full((bs, num_referent), 0.1, dtype=torch.float32)
 
             for b, (matched_pred_idx, matched_gt_idx) in enumerate(indices):
                 if len(matched_pred_idx) == 0:

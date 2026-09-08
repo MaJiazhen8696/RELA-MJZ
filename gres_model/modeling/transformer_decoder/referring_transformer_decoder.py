@@ -1,6 +1,9 @@
+import math
+
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
@@ -135,7 +138,16 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         )
         self.final_norm = nn.LayerNorm(hidden_dim)
         self.final_mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
-        self.query_gate = MLP(hidden_dim, hidden_dim, 1, 3)
+        self.region_visual_head = nn.Sequential(
+            nn.LayerNorm(mask_dim),
+            nn.Linear(mask_dim, hidden_dim, bias=False),
+        )
+        self.sentence_text_head = nn.Sequential(
+            nn.LayerNorm(768),
+            nn.Linear(768, hidden_dim, bias=False),
+        )
+        self.region_text_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
+        self.region_text_logit_bias = nn.Parameter(torch.tensor(0.0))
 
     @classmethod
     def from_config(cls, cfg, in_channels, mask_classification):
@@ -154,7 +166,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask):
+    def forward(self, x, mask_features, lang_feat, lang_mask, lang_pooler_output):
         src = []
         pos = []
         size_list = []
@@ -229,15 +241,43 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         final_masks = torch.einsum("bqc,bchw->bqhw", final_mask_embed, mask_features)
 
         ##################################################################################
-        
-        query_gate_logits = self.query_gate(q_fused).squeeze(-1)
+
+        hard_instance_masks = (final_masks[:, 1:].detach() > 0).to(mask_features.dtype)
+        hard_instance_mask_areas = hard_instance_masks.sum(dim=(-1, -2), keepdim=True)
+        pooled_mask_features = torch.einsum(
+            "bchw,bqhw->bqc",
+            mask_features,
+            hard_instance_masks / (hard_instance_mask_areas + 1e-8),
+        )
+        pooled_mask_valid = hard_instance_mask_areas.squeeze(-1).squeeze(-1) > 0
+
+        ##################################################################################
+
+        region_visual_embeddings = F.normalize(
+            self.region_visual_head(pooled_mask_features),
+            dim=-1,
+        )
+        sentence_text_embedding = F.normalize(
+            self.sentence_text_head(lang_pooler_output),
+            dim=-1,
+        )
+        region_text_similarity = torch.einsum(
+            "bqc,bc->bq",
+            region_visual_embeddings,
+            sentence_text_embedding,
+        )
+        region_relevance_logits = (
+            self.region_text_logit_scale.exp() * region_text_similarity
+            + self.region_text_logit_bias
+        )
 
         ##################################################################################
         out = {
             'query_masks': final_masks,
             'aux_query_masks': query_masks_list,
             'query_assign': query_assign_list,
-            'query_gate_logits': query_gate_logits,
+            'pooled_mask_valid': pooled_mask_valid,
+            'region_relevance_logits': region_relevance_logits,
         }
         return out
 

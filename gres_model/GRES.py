@@ -77,17 +77,18 @@ class GRES(nn.Module):
         sem_seg_head = build_sem_seg_head(cfg, backbone.output_shape())
 
         text_encoder = BertModel.from_pretrained(cfg.REFERRING.BERT_TYPE)
-        text_encoder.pooler = None
+        for parameter in text_encoder.pooler.parameters():
+            parameter.requires_grad = False
 
         weight_dict = {"loss_inst_dice": 4.0,
                        "loss_inst_bce": 2.0,
                        "loss_aux_dice": 1.0,
                        "loss_aux_bce": 0.5,
-                       "loss_gate_matched": 2.0,
+                       "loss_region_relevance": 2.0,
                        "loss_assign": 0.5,
                        }
 
-        matcher = HungarianMatcher(cost_bce=5.0, cost_dice=5.0, cost_class=2.0)
+        matcher = HungarianMatcher(cost_bce=5.0, cost_dice=5.0)
 
         criterion = ReferringCriterion(
             weight_dict=weight_dict,
@@ -134,13 +135,15 @@ class GRES(nn.Module):
         lang_mask = [x['lang_mask'].to(self.device) for x in batched_inputs]
         lang_mask = torch.cat(lang_mask, dim=0)
 
-        lang_feat = self.text_encoder(lang_emb, attention_mask=lang_mask)[0] # B, Nl, 768
+        lang_output = self.text_encoder(lang_emb, attention_mask=lang_mask)
+        lang_feat = lang_output.last_hidden_state
+        lang_pooler_output = lang_output.pooler_output
 
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask)
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask, lang_pooler_output)
 
         if self.training:
             targets = self.prepare_targets(batched_inputs, images)
@@ -163,16 +166,25 @@ class GRES(nn.Module):
                 align_corners=False,
             )
 
-            gate_pred_results = outputs["query_gate_logits"]
+            relevance_pred_results = outputs["region_relevance_logits"]
+            pooled_mask_valid_results = outputs["pooled_mask_valid"]
 
             del outputs
 
             processed_results = []
-            for mask_pred_result, gate_pred_result, input_per_image, image_size in zip(
-                mask_pred_results, gate_pred_results, batched_inputs, images.image_sizes
+            for mask_pred_result, relevance_pred_result, pooled_mask_valid_result, input_per_image, image_size in zip(
+                mask_pred_results,
+                relevance_pred_results,
+                pooled_mask_valid_results,
+                batched_inputs,
+                images.image_sizes,
             ):
                 processed_results.append({})
-                r, nt = retry_if_cuda_oom(self.refer_inference)(mask_pred_result, gate_pred_result)
+                r, nt = retry_if_cuda_oom(self.refer_inference)(
+                    mask_pred_result,
+                    relevance_pred_result,
+                    pooled_mask_valid_result,
+                )
                 processed_results[-1]["ref_seg"] = r
                 processed_results[-1]["nt_label"] = nt
 
@@ -208,21 +220,18 @@ class GRES(nn.Module):
             new_targets.append(target_dict)
         return new_targets
 
-    def refer_inference(self, query_masks, query_gate_logits):
+    def refer_inference(self, query_masks, region_relevance_logits, pooled_mask_valid):
         query_masks = query_masks[1:]
-        query_gate_logits = query_gate_logits[1:]
-
-        gate = query_gate_logits.sigmoid()
+        relevance = region_relevance_logits.sigmoid()
+        relevance = relevance * pooled_mask_valid.to(relevance.dtype)
         tau = 0.5
-        gate_max = gate.max()
+        relevance_max = relevance.max()
+        selected = (relevance > tau) & pooled_mask_valid
 
-        if gate_max < tau:
-            mask_pred = query_masks.new_zeros((1, query_masks.shape[-2], query_masks.shape[-1]))
-        else:
-            selected = gate > tau
-            if not selected.any():
-                selected[gate.argmax()] = True
+        if selected.any():
             mask_pred = query_masks[selected].sigmoid().max(dim=0, keepdim=True).values
+        else:
+            mask_pred = query_masks.new_zeros((1, query_masks.shape[-2], query_masks.shape[-1]))
 
-        nt_pred = torch.stack([gate_max - tau, tau - gate_max])
+        nt_pred = torch.stack([relevance_max - tau, tau - relevance_max])
         return mask_pred, nt_pred

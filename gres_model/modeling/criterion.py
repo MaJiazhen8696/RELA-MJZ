@@ -109,25 +109,31 @@ class ReferringCriterion(nn.Module):
             "loss_aux_dice": total_dice / norm,
         }
 
-    def loss_gate_matched(self, outputs, targets, indices):
-        query_gate_logits = outputs["query_gate_logits"]  # [B, Q]
-        gate_targets = torch.zeros_like(query_gate_logits)
-        gate_weights = query_gate_logits.new_full(query_gate_logits.shape, 0.1)
+    def loss_region_relevance(self, outputs, targets, indices):
+        relevance_logits = outputs["region_relevance_logits"]
+        relevance_targets = torch.zeros_like(relevance_logits)
+        relevance_weights = relevance_logits.new_full(relevance_logits.shape, 0.1)
 
         for b, (matched_pred_idx, _) in enumerate(indices):
             if len(matched_pred_idx) > 0:
-                gate_targets[b, matched_pred_idx] = 1.0
-                gate_weights[b, matched_pred_idx] = 1.0
+                region_idx = matched_pred_idx - 1
+                relevance_targets[b, region_idx] = 1.0
+                relevance_weights[b, region_idx] = 1.0
 
-        loss_gate_per_query = F.binary_cross_entropy_with_logits(
-            query_gate_logits,
-            gate_targets,
+        relevance_weights = relevance_weights * outputs["pooled_mask_valid"].to(
+            relevance_weights.dtype
+        )
+        loss_relevance = F.binary_cross_entropy_with_logits(
+            relevance_logits,
+            relevance_targets,
             reduction="none",
         )
-        loss_gate = (loss_gate_per_query * gate_weights).sum() / gate_weights.sum().clamp(min=1.0)
+        loss_relevance = (
+            loss_relevance * relevance_weights
+        ).sum() / relevance_weights.sum().clamp(min=1.0)
 
         return {
-            "loss_gate_matched": loss_gate,
+            "loss_region_relevance": loss_relevance,
         }
 
     def build_assign_target(self, gt_masks, index_pair, size):
@@ -178,14 +184,13 @@ class ReferringCriterion(nn.Module):
         # Compute Hungarian matching once, then reuse the same assignment in
         # all query-level losses that need it.
         query_masks = outputs["query_masks"]
-        query_gate_logits = outputs["query_gate_logits"]
         gt_masks_list = [t["masks"] for t in targets]
-        indices = self.matcher(query_masks, gt_masks_list, query_gate_logits) ####
+        indices = self.matcher(query_masks, gt_masks_list)
 
         losses = {}
         losses.update(self.loss_instance_masks(outputs, targets, indices))
         losses.update(self.loss_aux_masks(outputs, targets, indices))
-        losses.update(self.loss_gate_matched(outputs, targets, indices))
+        losses.update(self.loss_region_relevance(outputs, targets, indices))
         losses.update(self.loss_assign(outputs, targets, indices))
 
         return losses

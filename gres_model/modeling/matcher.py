@@ -8,25 +8,22 @@ class HungarianMatcher(nn.Module):
     """Hungarian matcher for instance-level mask assignment.
 
     Computes a cost matrix from predicted query masks and ground-truth
-    instance masks using a combination of sigmoid BCE, Dice, and query
-    referent class costs, then solves the optimal bipartite matching with
-    the Hungarian algorithm.
+    instance masks using sigmoid BCE and Dice, then solves the optimal
+    bipartite matching with the Hungarian algorithm.
     """
 
-    def __init__(self, cost_bce: float = 2.0, cost_dice: float = 5.0, cost_class: float = 2.0):
+    def __init__(self, cost_bce: float = 2.0, cost_dice: float = 5.0):
         """
         Args:
             cost_bce:  relative weight of sigmoid BCE in the cost matrix.
             cost_dice: relative weight of Dice in the cost matrix.
-            cost_class: relative weight of the query referent class cost.
         """
         super().__init__()
         self.cost_bce   = cost_bce
         self.cost_dice  = cost_dice
-        self.cost_class = cost_class
        
     @torch.no_grad()
-    def forward(self, pred_masks, gt_masks_list, pred_gate_logits):
+    def forward(self, pred_masks, gt_masks_list):
         """Compute optimal query-to-GT matching for every sample in the batch.
 
         Args:
@@ -34,8 +31,6 @@ class HungarianMatcher(nn.Module):
             gt_masks_list: list of length B, each element is a Tensor of
                            shape [N_i, H_gt, W_gt] (binary GT instance masks).
                            N_i can be 0 for no-target samples.
-            pred_gate_logits: optional [B, Q] referent logits used as class cost.
-
         Returns:
             list of tuples ``(matched_pred_indices, matched_gt_indices)`` of
             length B.  For no-target samples (N_i == 0) both tensors are empty.

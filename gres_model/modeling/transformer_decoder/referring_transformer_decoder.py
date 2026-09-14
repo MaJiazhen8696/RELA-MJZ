@@ -185,11 +185,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         query_feats = []
         query_masks_list = []
         query_assign_list = []
-        self_attn_mask = torch.zeros(self.num_queries, self.num_queries, dtype=torch.bool, device=src[0].device)
-        self_attn_mask[1:, 0] = True
-
-
-
         ##################################################################################
 
         # QxNxC
@@ -219,7 +214,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
                 query_content = self.query_self_attn_layers[decoder_round][level_index](
                     query_content,
-                    tgt_mask=self_attn_mask,
                     query_pos=query_pos,
                 )
 

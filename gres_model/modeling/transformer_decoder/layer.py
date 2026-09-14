@@ -143,7 +143,12 @@ class HardGumbelCrossAttentionLayer(nn.Module):
         query = self.query_proj(tgt + query_pos).transpose(0, 1)
         key = self.key_proj(memory + pos).transpose(0, 1)
         value = self.value_proj(memory).transpose(0, 1)
-        similarity = torch.einsum("bqc,bpc->bqp", query, key) * self.scale
+        with torch.cuda.amp.autocast(enabled=False):
+            similarity = torch.einsum(
+                "bqc,bpc->bqp",
+                query.float(),
+                key.float(),
+            ) * self.scale
         assignment = F.gumbel_softmax( similarity.float(), tau=self.tau, hard=True, dim=1 )
         weights = assignment / assignment.sum(dim=-1, keepdim=True).clamp_min(1.0)
         assigned_value = torch.einsum("bqp,bpc->bqc", weights.to(value), value)

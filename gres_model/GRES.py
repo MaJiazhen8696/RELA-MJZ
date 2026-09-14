@@ -85,6 +85,7 @@ class GRES(nn.Module):
                        "loss_aux_dice": 1.0,
                        "loss_aux_bce": 0.5,
                        "loss_region_relevance": 2.0,
+                       "loss_annotated_region_relevance": 1.0,
                        "loss_assign": 0.5,
                        }
 
@@ -142,12 +143,17 @@ class GRES(nn.Module):
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
+        targets = self.prepare_targets(batched_inputs, images) if self.training else None
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask, lang_pooler_output)
+        outputs = self.sem_seg_head(
+            features,
+            lang_feat,
+            lang_mask,
+            lang_pooler_output,
+            targets,
+        )
 
         if self.training:
-            targets = self.prepare_targets(batched_inputs, images)
-
             losses = self.criterion(outputs, targets)
 
             for k in list(losses.keys()):

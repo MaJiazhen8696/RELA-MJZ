@@ -136,6 +136,14 @@ class ReferringCriterion(nn.Module):
             "loss_region_relevance": loss_relevance,
         }
 
+    def loss_annotated_region_relevance(self, outputs):
+        return {
+            "loss_annotated_region_relevance": F.binary_cross_entropy_with_logits(
+                outputs["annotated_region_relevance_logits"],
+                outputs["annotated_region_relevance_targets"],
+            ),
+        }
+
     def build_assign_target(self, gt_masks, index_pair, size):
         target = torch.zeros(size, dtype=torch.long, device=gt_masks.device)
 
@@ -191,6 +199,7 @@ class ReferringCriterion(nn.Module):
         losses.update(self.loss_instance_masks(outputs, targets, indices))
         losses.update(self.loss_aux_masks(outputs, targets, indices))
         losses.update(self.loss_region_relevance(outputs, targets, indices))
+        losses.update(self.loss_annotated_region_relevance(outputs))
         losses.update(self.loss_assign(outputs, targets, indices))
 
         return losses

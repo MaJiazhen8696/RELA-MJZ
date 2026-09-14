@@ -166,7 +166,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask, lang_pooler_output):
+    def forward(self, x, mask_features, lang_feat, lang_mask, lang_pooler_output, targets):
         src = []
         pos = []
         size_list = []
@@ -271,6 +271,43 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             + self.region_text_logit_bias
         )
 
+        if self.training:
+            annotated_region_relevance_logits = []
+            annotated_region_relevance_targets = []
+            for batch_index, target in enumerate(targets):
+                gt_masks = target['masks']
+                candidate_masks = target['candidate_masks']
+                annotated_masks = torch.cat([gt_masks, candidate_masks], dim=0)
+                pooled_masks = F.adaptive_max_pool2d(
+                    annotated_masks.unsqueeze(1).float(),
+                    mask_features.shape[-2:],
+                ).squeeze(1)
+                mask_areas = pooled_masks.sum(dim=(-1, -2), keepdim=True)
+                pooled_features = torch.einsum(
+                    'chw,nhw->nc',
+                    mask_features[batch_index],
+                    pooled_masks / mask_areas,
+                )
+                visual_embeddings = F.normalize(
+                    self.region_visual_head(pooled_features),
+                    dim=-1,
+                )
+                similarities = torch.einsum(
+                    'nc,c->n',
+                    visual_embeddings,
+                    sentence_text_embedding[batch_index],
+                )
+                annotated_region_relevance_logits.append(
+                    self.region_text_logit_scale.exp() * similarities
+                    + self.region_text_logit_bias
+                )
+                annotated_region_relevance_targets.append(
+                    torch.cat([
+                        similarities.new_ones(gt_masks.shape[0]),
+                        similarities.new_zeros(candidate_masks.shape[0]),
+                    ])
+                )
+
         ##################################################################################
         out = {
             'query_masks': final_masks,
@@ -279,6 +316,13 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             'pooled_mask_valid': pooled_mask_valid,
             'region_relevance_logits': region_relevance_logits,
         }
+        if self.training:
+            out['annotated_region_relevance_logits'] = torch.cat(
+                annotated_region_relevance_logits
+            )
+            out['annotated_region_relevance_targets'] = torch.cat(
+                annotated_region_relevance_targets
+            )
         return out
 
     def forward_mask_heads(self, query_content, visual_features, mask_size, head_index):

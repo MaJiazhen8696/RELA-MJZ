@@ -88,15 +88,6 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
         ann_lib[ann_id] = ann
         return ann
 
-    image_to_candidate_ann_ids = {}
-    for ref in refs:
-        for ann_id in ref["ann_id"]:
-            if ann_id == -1 or refer_api.Anns[ann_id]["iscrowd"]:
-                continue
-            image_to_candidate_ann_ids.setdefault(ref["image_id"], [])
-            if ann_id not in image_to_candidate_ann_ids[ref["image_id"]]:
-                image_to_candidate_ann_ids[ref["image_id"]].append(ann_id)
-
     NT_count = 0
     MT_count = 0
 
@@ -134,16 +125,6 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
                     obj.append(ann)
 
         record["annotations"] = obj
-        record["candidate_annotations"] = [
-            ann
-            for ann in (
-                _build_annotation(refer_api.Anns[ann_id], image_id)
-                for ann_id in image_to_candidate_ann_ids.get(image_id, [])
-                if ann_id not in ref_dict['ann_id']
-            )
-            if ann is not None
-        ]
-
         # Process referring expressions
         sents = ref_dict['sentences']
         for sent in sents:

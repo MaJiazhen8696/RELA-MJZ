@@ -77,6 +77,11 @@ class GRES(nn.Module):
 
         # language backbone
         self.text_encoder = lang_backbone
+        self.text_category_head = nn.Sequential(
+            nn.Linear(lang_backbone.config.hidden_size, 128),
+            nn.GELU(),
+            nn.Linear(128, num_queries),
+        )
         self.single_target_text_swap_prob = single_target_text_swap_prob
 
     @classmethod
@@ -94,6 +99,7 @@ class GRES(nn.Module):
             "loss_aux_dice": cfg.MODEL.MASK_FORMER.AUX_DICE_WEIGHT,
             "loss_aux_bce": cfg.MODEL.MASK_FORMER.AUX_MASK_WEIGHT,
             "loss_no_target": cfg.MODEL.MASK_FORMER.NO_TARGET_WEIGHT,
+            "loss_text_category": cfg.MODEL.MASK_FORMER.TEXT_CATEGORY_WEIGHT,
         }
 
         criterion = ReferringCriterion(
@@ -149,12 +155,14 @@ class GRES(nn.Module):
 
         lang_output = self.text_encoder(lang_emb, attention_mask=lang_mask)
         lang_feat = lang_output.last_hidden_state
+        text_category_logits = self.text_category_head(lang_feat[:, 0, :])
 
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask)
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask, text_category_logits)
+        outputs["text_category_logits"] = text_category_logits
 
         if self.training:
             targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
@@ -175,13 +183,15 @@ class GRES(nn.Module):
             )
 
             no_target_pred_results = outputs["no_target_logits"]
+            text_category_probs = outputs["text_category_logits"].float().sigmoid()
 
             del outputs
 
             processed_results = []
-            for mask_pred_result, no_target_pred_result, image_size in zip(
+            for mask_pred_result, no_target_pred_result, category_probs, image_size in zip(
                 mask_pred_results,
                 no_target_pred_results,
+                text_category_probs,
                 images.image_sizes,
             ):
                 processed_results.append({})
@@ -191,6 +201,7 @@ class GRES(nn.Module):
                 )
                 processed_results[-1]["ref_seg"] = r
                 processed_results[-1]["nt_label"] = nt
+                processed_results[-1]["text_category_probs"] = category_probs
 
             return processed_results
 
@@ -242,6 +253,8 @@ class GRES(nn.Module):
                 gt_masks = gt_masks[:0]
                 category_ids = category_ids[:0]
             superclass_ids = self.category_to_superclass[category_ids]
+            text_category_labels = torch.zeros(self.num_queries, device=self.device)
+            text_category_labels[superclass_ids] = 1.0
             class_masks = torch.zeros(
                 (self.num_queries, h_pad, w_pad), dtype=torch.bool, device=self.device,
             )
@@ -251,6 +264,7 @@ class GRES(nn.Module):
                 )
             new_targets.append({
                 "masks": class_masks,
+                "text_category_labels": text_category_labels,
                 "empty": torch.tensor(
                     data_per_image['empty'] or augmented_no_target[index],
                     dtype=torch.bool, device=self.device,

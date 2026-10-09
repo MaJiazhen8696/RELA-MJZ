@@ -9,6 +9,31 @@ class ReferringCriterion(nn.Module):
         self.weight_dict = weight_dict
         self.empty_class_weight = empty_class_weight
 
+    def forward(self, outputs, targets):
+        targets = self.prepare_targets(targets)
+        mask_bce, mask_dice = self.loss_category_masks(outputs, targets)
+        aux_bce, aux_dice = self.loss_aux_masks(outputs, targets)
+        no_target_loss = self.loss_no_target(outputs, targets)
+        text_category_loss = self.loss_text_category(outputs, targets)
+
+        return {
+            "loss_category_bce": mask_bce,
+            "loss_category_dice": mask_dice,
+            "loss_aux_bce": aux_bce,
+            "loss_aux_dice": aux_dice,
+            "loss_no_target": no_target_loss,
+            "loss_text_category": text_category_loss,
+        }
+
+    def prepare_targets(self, targets):
+        mask_targets = torch.stack([target["masks"] for target in targets]).float()
+        return {
+            "masks": mask_targets,
+            "present": mask_targets.flatten(2).any(dim=-1).float(),
+            "no_target_labels": torch.stack([target["empty"] for target in targets]).float(),
+            "text_category_labels": torch.stack([target["text_category_labels"] for target in targets]),
+        }
+
     def loss_masks(self, logits, mask_targets, present):
         mask_targets = mask_targets.flatten(2)
         logits = logits.float().flatten(2)
@@ -29,34 +54,38 @@ class ReferringCriterion(nn.Module):
         dice = ((dice * present).sum(dim=-1) / present_count).mean()
         return bce, dice
 
-    def forward(self, outputs, targets):
-        mask_targets = torch.stack([target["masks"] for target in targets]).float()
-        present = mask_targets.flatten(2).any(dim=-1).float()
+    def loss_category_masks(self, outputs, targets):
         final_logits = F.interpolate(
-            outputs["query_masks"].float(), size=mask_targets.shape[-2:],
+            outputs["query_masks"].float(), size=targets["masks"].shape[-2:],
             mode="bilinear", align_corners=False,
         )
-        bce, dice = self.loss_masks(final_logits, mask_targets, present)
+        return self.loss_masks(final_logits, targets["masks"], targets["present"])
+
+    def loss_aux_masks(self, outputs, targets):
         level_weights = (0.25, 0.5, 1.0)
         aux_bce = outputs["query_masks"].new_zeros((), dtype=torch.float32)
         aux_dice = outputs["query_masks"].new_zeros((), dtype=torch.float32)
         for weight, logits in zip(level_weights, outputs["aux_query_masks"]):
             level_targets = F.interpolate(
-                mask_targets, size=logits.shape[-2:],
+                targets["masks"], size=logits.shape[-2:],
                 mode="bilinear", align_corners=False,
             )
-            level_bce, level_dice = self.loss_masks(logits, level_targets, present)
+            level_bce, level_dice = self.loss_masks(logits, level_targets, targets["present"])
             aux_bce = aux_bce + weight * level_bce
             aux_dice = aux_dice + weight * level_dice
+        return aux_bce / sum(level_weights), aux_dice / sum(level_weights)
 
-        no_target_labels = torch.stack([target["empty"] for target in targets]).float()
-        no_target_loss = F.binary_cross_entropy_with_logits(
-            outputs["no_target_logits"].float(), no_target_labels,
+    def loss_no_target(self, outputs, targets):
+        return F.binary_cross_entropy_with_logits(
+            outputs["no_target_logits"].float(), targets["no_target_labels"],
         )
-        return {
-            "loss_category_bce": bce,
-            "loss_category_dice": dice,
-            "loss_aux_bce": aux_bce / sum(level_weights),
-            "loss_aux_dice": aux_dice / sum(level_weights),
-            "loss_no_target": no_target_loss,
-        }
+
+    def loss_text_category(self, outputs, targets):
+        text_category_loss = F.binary_cross_entropy_with_logits(
+            outputs["text_category_logits"].float(), targets["text_category_labels"], reduction="none",
+        ).mean(dim=-1)
+        text_category_valid = 1.0 - targets["no_target_labels"]
+        return (
+            (text_category_loss * text_category_valid).sum()
+            / text_category_valid.sum().clamp(min=1.0)
+        )

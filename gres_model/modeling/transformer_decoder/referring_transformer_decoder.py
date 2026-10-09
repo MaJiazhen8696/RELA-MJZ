@@ -1,6 +1,7 @@
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
@@ -168,7 +169,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask):
+    def forward(self, x, mask_features, lang_feat, lang_mask, text_category_logits):
         src = []
         pos = []
         size_list = []
@@ -246,8 +247,10 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         text_weights = lang_mask.to(proj_lang_feat.dtype)
         text_feature = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)
+        category_weights = F.logsigmoid(text_category_logits.float()).softmax(dim=-1)
+        query_feature = (q_fused * category_weights.to(q_fused.dtype).unsqueeze(-1)).sum(dim=1)
         no_target_logits = self.no_target_head(
-            torch.cat([q_fused.mean(dim=1), text_feature], dim=-1)
+            torch.cat([query_feature, text_feature], dim=-1)
         ).squeeze(-1)
 
         ##################################################################################

@@ -10,6 +10,9 @@ from detectron2.utils.comm import all_gather, is_main_process, synchronize
 from detectron2.utils.file_io import PathManager
 from detectron2.evaluation.evaluator import DatasetEvaluator
 
+from ..modeling.categories import COCO_TO_SUPERCLASS, SUPERCLASS_NAMES
+from .text_category_metrics import compute_text_category_metrics
+
 
 def computeIoU(pred_seg, gd_seg):
     I = np.sum(np.logical_and(pred_seg, gd_seg))
@@ -63,6 +66,8 @@ class ReferEvaluator(DatasetEvaluator):
                 'sent_info':input['sentence'],
                 'pred_nt': pred_nt,
                 'gt_nt': input.get('empty', False),
+                'text_category_probs': output['text_category_probs'].detach().to(self._cpu_device).tolist(),
+                'gt_superclasses': sorted({COCO_TO_SUPERCLASS[category_id] for category_id in input['gt_classes'].tolist()}),
                 'pred_mask': pred_mask, 
                 'gt_mask': gt
                 })
@@ -122,6 +127,16 @@ class ReferEvaluator(DatasetEvaluator):
             ref_result['pred_nt'] = eval_sample['pred_nt']
             ref_result['sent'] = eval_sample['sent']
             ref_result['sent_info'] = eval_sample['sent_info']
+            category_probs = eval_sample['text_category_probs']
+            gt_superclasses = eval_sample['gt_superclasses']
+            predicted_superclasses = [index for index, probability in enumerate(category_probs) if probability >= 0.5]
+            top1 = max(range(len(SUPERCLASS_NAMES)), key=category_probs.__getitem__)
+            ref_result['text_category_probs'] = dict(zip(SUPERCLASS_NAMES, category_probs))
+            ref_result['gt_superclasses'] = [SUPERCLASS_NAMES[index] for index in gt_superclasses]
+            ref_result['pred_superclasses'] = [SUPERCLASS_NAMES[index] for index in predicted_superclasses]
+            ref_result['text_category_top1'] = SUPERCLASS_NAMES[top1]
+            ref_result['text_category_top1_hit'] = top1 in gt_superclasses if not eval_sample['gt_nt'] else None
+            ref_result['text_category_exact_match'] = predicted_superclasses == gt_superclasses if not eval_sample['gt_nt'] else None
 
             I, U = computeIoU(eval_sample['pred_mask'], eval_sample['gt_mask'])
 
@@ -187,6 +202,9 @@ class ReferEvaluator(DatasetEvaluator):
         # results for each source
         for src in detected_srcs:
             res = {}
+            res.update(compute_text_category_metrics(
+                [sample for sample in predictions if sample['source'] == src], SUPERCLASS_NAMES,
+            ))
             res['gIoU'] = 100. * (accum_IoU[src] / total_count[src])
             res['cIoU'] = accum_I[src] * 100. / accum_U[src]
 
@@ -209,6 +227,7 @@ class ReferEvaluator(DatasetEvaluator):
         # global results
         if len(detected_srcs) > 1:
             res_full = {}
+            res_full.update(compute_text_category_metrics(predictions, SUPERCLASS_NAMES))
             res_full['gIoU'] = 100. * _sum_values(accum_IoU) / _sum_values(total_count)
             res_full['cIoU'] =  100. * _sum_values(accum_I) / _sum_values(accum_U)
 

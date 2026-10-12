@@ -1,5 +1,5 @@
 {
     "python.analysis.extraPaths": [
-        "./detectron2"
+        "../RELA-MJZ/detectron2"
     ]
 }

@@ -12,6 +12,7 @@ from detectron2.data import MetadataCatalog
 from detectron2.modeling import META_ARCH_REGISTRY, build_backbone, build_sem_seg_head
 from detectron2.modeling.backbone import Backbone
 from detectron2.structures import ImageList
+from detectron2.utils.events import get_event_storage
 from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.criterion import ReferringCriterion
@@ -43,6 +44,7 @@ class GRES(nn.Module):
         test_topk_per_image: int,
         lang_backbone: nn.Module,
         single_target_text_swap_prob: float,
+        gt_category_decay_iters: float,
     ):
 
         super().__init__()
@@ -83,6 +85,7 @@ class GRES(nn.Module):
             nn.Linear(128, num_queries),
         )
         self.single_target_text_swap_prob = single_target_text_swap_prob
+        self.gt_category_decay_iters = gt_category_decay_iters
 
     @classmethod
     def from_config(cls, cfg):
@@ -131,6 +134,7 @@ class GRES(nn.Module):
             "test_topk_per_image": cfg.TEST.DETECTIONS_PER_IMAGE,
             "lang_backbone": text_encoder,
             "single_target_text_swap_prob": cfg.REFERRING.SINGLE_TARGET_TEXT_SWAP_PROB,
+            "gt_category_decay_iters": 0.3 * cfg.SOLVER.MAX_ITER,
         }
 
     @property
@@ -156,17 +160,27 @@ class GRES(nn.Module):
         lang_output = self.text_encoder(lang_emb, attention_mask=lang_mask)
         lang_feat = lang_output.last_hidden_state
         text_category_logits = self.text_category_head(lang_feat[:, 0, :])
+        category_weights = F.logsigmoid(text_category_logits.float()).softmax(dim=-1)
+
+        if self.training:
+            targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
+            gt_ratio = 0.2 * max(1.0 - get_event_storage().iter / self.gt_category_decay_iters, 0.0)
+            if gt_ratio > 0:
+                positive = ~torch.stack([target["empty"] for target in targets])
+                gt_weights = torch.stack([target["text_category_labels"] for target in targets])[positive]
+                gt_weights = gt_weights / gt_weights.sum(dim=-1, keepdim=True)
+                mixed_weights = category_weights.clone()
+                mixed_weights[positive] = (1.0 - gt_ratio) * category_weights[positive] + gt_ratio * gt_weights
+                category_weights = mixed_weights
 
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask, text_category_logits)
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask, category_weights)
         outputs["text_category_logits"] = text_category_logits
 
         if self.training:
-            targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
-
             losses = self.criterion(outputs, targets)
 
             for k in losses:

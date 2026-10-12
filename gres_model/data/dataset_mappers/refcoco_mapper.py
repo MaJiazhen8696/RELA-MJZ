@@ -157,6 +157,7 @@ class RefCOCOMapper:
             dataset_dict["instances"] = instances
         else:
             dataset_dict["gt_mask"] = gt_masks
+            dataset_dict["gt_classes"] = instances.gt_classes
 
         dataset_dict["empty"] = empty
         dataset_dict["gt_mask_merged"] = self._merge_masks(gt_masks) if self.merge else None

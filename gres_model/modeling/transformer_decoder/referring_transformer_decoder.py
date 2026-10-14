@@ -119,6 +119,12 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             dropout=0.0,
             normalize_before=pre_norm,
         )
+        self.query_lang_gate = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+        )
 
         self.level_embed = nn.Embedding(self.num_feature_levels, hidden_dim)
         self.input_proj = nn.ModuleList()
@@ -198,12 +204,13 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         lang_padding_mask = ~lang_mask.squeeze(-1).bool()
         proj_lang_feat = self.lang_proj(lang_feat.permute(0, 2, 1))
         
-        query_content, _ = self.query_lang_att_layer(
+        lang_query, _ = self.query_lang_att_layer(
             query_content,
             proj_lang_feat.permute(1, 0, 2),
             memory_key_padding_mask=lang_padding_mask,
             query_pos=query_pos,
         )
+        query_content = query_content + self.query_lang_gate(lang_query) * lang_query
 
         ##################################################################################
 

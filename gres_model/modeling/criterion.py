@@ -2,12 +2,19 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .text_category_weights import TEXT_CATEGORY_POS_WEIGHTS
+
 
 class ReferringCriterion(nn.Module):
     def __init__(self, weight_dict, empty_class_weight):
         super().__init__()
         self.weight_dict = weight_dict
         self.empty_class_weight = empty_class_weight
+        self.register_buffer(
+            "text_category_pos_weights",
+            torch.tensor(TEXT_CATEGORY_POS_WEIGHTS, dtype=torch.float32),
+            persistent=False,
+        )
 
     def forward(self, outputs, targets):
         targets = self.prepare_targets(targets)
@@ -82,7 +89,8 @@ class ReferringCriterion(nn.Module):
 
     def loss_text_category(self, outputs, targets):
         text_category_loss = F.binary_cross_entropy_with_logits(
-            outputs["text_category_logits"].float(), targets["text_category_labels"], reduction="none",
+            outputs["text_category_logits"].float(), targets["text_category_labels"],
+            pos_weight=self.text_category_pos_weights, reduction="none",
         ).mean(dim=-1)
         text_category_valid = 1.0 - targets["no_target_labels"]
         return (

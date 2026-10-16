@@ -2,19 +2,12 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .text_category_weights import TEXT_CATEGORY_POS_WEIGHTS
-
 
 class ReferringCriterion(nn.Module):
     def __init__(self, weight_dict, empty_class_weight):
         super().__init__()
         self.weight_dict = weight_dict
         self.empty_class_weight = empty_class_weight
-        self.register_buffer(
-            "text_category_pos_weights",
-            torch.tensor(TEXT_CATEGORY_POS_WEIGHTS, dtype=torch.float32),
-            persistent=False,
-        )
 
     def forward(self, outputs, targets):
         targets = self.prepare_targets(targets)
@@ -30,6 +23,7 @@ class ReferringCriterion(nn.Module):
             "loss_aux_dice": aux_dice,
             "loss_no_target": no_target_loss,
             "loss_text_category": text_category_loss,
+            "loss_visual_prior": self.loss_visual_prior(outputs, targets),
         }
 
     def prepare_targets(self, targets):
@@ -39,7 +33,14 @@ class ReferringCriterion(nn.Module):
             "present": mask_targets.flatten(2).any(dim=-1).float(),
             "no_target_labels": torch.stack([target["empty"] for target in targets]).float(),
             "text_category_labels": torch.stack([target["text_category_labels"] for target in targets]),
+            "visual_prior_targets": torch.stack([target["visual_prior_targets"] for target in targets]),
         }
+
+    def loss_visual_prior(self, outputs, targets):
+        mask_targets = targets["visual_prior_targets"]
+        present = mask_targets.flatten(2).any(dim=-1).float()
+        bce, dice = self.loss_masks(outputs["visual_prior_logits"], mask_targets, present)
+        return bce + dice
 
     def loss_masks(self, logits, mask_targets, present):
         mask_targets = mask_targets.flatten(2)
@@ -90,7 +91,7 @@ class ReferringCriterion(nn.Module):
     def loss_text_category(self, outputs, targets):
         text_category_loss = F.binary_cross_entropy_with_logits(
             outputs["text_category_logits"].float(), targets["text_category_labels"],
-            pos_weight=self.text_category_pos_weights, reduction="none",
+            reduction="none",
         ).mean(dim=-1)
         text_category_valid = 1.0 - targets["no_target_labels"]
         return (

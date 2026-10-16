@@ -17,6 +17,8 @@ from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.criterion import ReferringCriterion
 from .modeling.categories import COCO_TO_SUPERCLASS
+from .modeling.visual_fpn import VisualFPN
+from .modeling.visual_prior_head import VisualPriorHead
 
 
 @META_ARCH_REGISTRY.register()
@@ -49,6 +51,8 @@ class GRES(nn.Module):
 
         super().__init__()
         self.backbone = backbone
+        self.visual_fpn = VisualFPN(backbone.output_shape(), conv_dim=256)
+        self.visual_prior_head = VisualPriorHead(self.visual_fpn.out_channels)
         self.sem_seg_head = sem_seg_head
         self.criterion = criterion
         self.num_queries = num_queries
@@ -103,6 +107,7 @@ class GRES(nn.Module):
             "loss_aux_bce": cfg.MODEL.MASK_FORMER.AUX_MASK_WEIGHT,
             "loss_no_target": cfg.MODEL.MASK_FORMER.NO_TARGET_WEIGHT,
             "loss_text_category": cfg.MODEL.MASK_FORMER.TEXT_CATEGORY_WEIGHT,
+            "loss_visual_prior": cfg.MODEL.MASK_FORMER.VISUAL_PRIOR_WEIGHT,
         }
 
         criterion = ReferringCriterion(
@@ -177,8 +182,11 @@ class GRES(nn.Module):
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
+        visual_features = self.visual_fpn(features)
+        visual_prior_logits = self.visual_prior_head(visual_features)
         outputs = self.sem_seg_head(features, lang_feat, lang_mask, category_weights)
         outputs["text_category_logits"] = text_category_logits
+        outputs["visual_prior_logits"] = visual_prior_logits
 
         if self.training:
             losses = self.criterion(outputs, targets)
@@ -198,14 +206,16 @@ class GRES(nn.Module):
 
             no_target_pred_results = outputs["no_target_logits"]
             text_category_probs = outputs["text_category_logits"].float().sigmoid()
+            visual_prior_probs = outputs["visual_prior_logits"].float().sigmoid()
 
             del outputs
 
             processed_results = []
-            for mask_pred_result, no_target_pred_result, category_probs, image_size in zip(
+            for mask_pred_result, no_target_pred_result, category_probs, prior_probs, image_size in zip(
                 mask_pred_results,
                 no_target_pred_results,
                 text_category_probs,
+                visual_prior_probs,
                 images.image_sizes,
             ):
                 processed_results.append({})
@@ -216,6 +226,7 @@ class GRES(nn.Module):
                 processed_results[-1]["ref_seg"] = r
                 processed_results[-1]["nt_label"] = nt
                 processed_results[-1]["text_category_probs"] = category_probs
+                processed_results[-1]["visual_prior_probs"] = prior_probs
 
             return processed_results
 
@@ -278,6 +289,7 @@ class GRES(nn.Module):
                 )
             new_targets.append({
                 "masks": class_masks,
+                "visual_prior_targets": data_per_image["visual_prior_targets"].to(self.device),
                 "text_category_labels": text_category_labels,
                 "empty": torch.tensor(
                     data_per_image['empty'] or augmented_no_target[index],

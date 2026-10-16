@@ -98,6 +98,7 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
         record["height"] = img_dict["height"]
         record["width"] = img_dict["width"]
         image_id = record["image_id"] = img_dict["id"]
+        record["image_annotations"] = refer_api.imgToAnns[image_id]
 
         # Check that information of image, ann and ref match each other
         # This fails only when the data parsing logic or the annotation file is buggy.

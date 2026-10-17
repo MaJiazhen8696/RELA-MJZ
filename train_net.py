@@ -33,6 +33,7 @@ from detectron2.engine import (
     DefaultTrainer,
     default_argument_parser,
     default_setup,
+    hooks,
     launch,
 )
 from detectron2.evaluation import DatasetEvaluators, verify_results
@@ -51,6 +52,10 @@ from gres_model import (
 
 
 class Trainer(DefaultTrainer):
+
+    def build_hooks(self):
+        # Evaluate saved checkpoints in a separate process, including the final one.
+        return [hook for hook in super().build_hooks() if not isinstance(hook, hooks.EvalHook)]
 
     @classmethod
     def build_evaluator(cls, cfg, dataset_name, output_folder=None):

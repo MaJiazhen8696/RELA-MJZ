@@ -467,7 +467,7 @@ class MultiModalSwinTransformer(nn.Module):
         outs = {}
         for i in range(self.num_layers):
             layer = self.layers[i]
-            x_out, H, W, x, Wh, Ww, x_vis = layer(x, Wh, Ww, l, l_mask)
+            x_out, H, W, x, Wh, Ww = layer(x, Wh, Ww, l, l_mask)
 
             if i in self.out_indices:
                 norm_layer = getattr(self, f'norm{i}')
@@ -475,12 +475,6 @@ class MultiModalSwinTransformer(nn.Module):
 
                 out = x_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
                 outs["res{}".format(i + 2)] = out
-
-            if i in (1, 2, 3):
-                # Raw features before this stage's PWAM, without the multimodal output norm.
-                outs["vis{}".format(i + 2)] = (
-                    x_vis.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
-                )
 
         return outs
 
@@ -592,9 +586,6 @@ class MMBasicLayer(nn.Module):
             else:
                 x = blk(x, attn_mask)  # output of a Block has shape (B, H*W, dim)
 
-        # Earlier stages can still inject language through their residual gates.
-        x_vis = x
-
         # PWAM fusion
         x_residual = self.fusion(x, l, l_mask)
 
@@ -605,9 +596,9 @@ class MMBasicLayer(nn.Module):
             x = x + (self.res_gate(x_residual) * x_residual)
             x_down = self.downsample(x, H, W)
             Wh, Ww = (H + 1) // 2, (W + 1) // 2
-            return x_residual, H, W, x_down, Wh, Ww, x_vis
+            return x_residual, H, W, x_down, Wh, Ww
         else:
-            return x_residual, H, W, None, H, W, x_vis
+            return x_residual, H, W, None, H, W
 
 
 class PWAM(nn.Module):
@@ -763,25 +754,19 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
             use_checkpoint=use_checkpoint,
         )
 
-        self._out_features = list(cfg.MODEL.SWIN.OUT_FEATURES) + ["vis3", "vis4", "vis5"]
+        self._out_features = cfg.MODEL.SWIN.OUT_FEATURES
 
         self._out_feature_strides = {
             "res2": 4,
             "res3": 8,
             "res4": 16,
             "res5": 32,
-            "vis3": 8,
-            "vis4": 16,
-            "vis5": 32,
         }
         self._out_feature_channels = {
             "res2": self.num_features[0],
             "res3": self.num_features[1],
             "res4": self.num_features[2],
             "res5": self.num_features[3],
-            "vis3": self.num_features[1],
-            "vis4": self.num_features[2],
-            "vis5": self.num_features[3],
         }
 
     def forward(self, x, l, l_mask):
@@ -789,7 +774,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         Args:
             x: Tensor of shape (N,C,H,W). H, W must be a multiple of ``self.size_divisibility``.
         Returns:
-            dict[str->Tensor]: configured res features and raw pre-PWAM vis3/vis4/vis5 features.
+            dict[str->Tensor]: names and the corresponding features
         """
         assert (
             x.dim() == 4

@@ -4,7 +4,6 @@ import logging
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.data import detection_utils as utils
@@ -12,8 +11,6 @@ from detectron2.data import transforms as T
 
 from transformers import BertTokenizer
 from pycocotools import mask as coco_mask
-
-from ...modeling.categories import COCO_TO_SUPERCLASS, SUPERCLASS_NAMES
 
 __all__ = ["RefCOCOMapper"]
 
@@ -110,23 +107,6 @@ class RefCOCOMapper:
     def _merge_masks(x):
         return x.sum(dim=0, keepdim=True).clamp(max=1)
 
-    @staticmethod
-    def _visual_prior_targets(annotations, height, width, transforms, image_shape):
-        """Union non-crowd instances and average downsample to stride 8."""
-        h, w = image_shape
-        foreground = np.zeros((len(SUPERCLASS_NAMES), h, w), dtype=bool)
-        for annotation in annotations:
-            if annotation["iscrowd"]:
-                continue
-            rles = coco_mask.frPyObjects(annotation["segmentation"], height, width)
-            mask = coco_mask.decode(rles).any(axis=2).astype(np.uint8)
-            mask = transforms.apply_segmentation(mask).astype(bool)
-            superclass_id = COCO_TO_SUPERCLASS[annotation["category_id"]]
-            foreground[superclass_id] |= mask
-
-        foreground = torch.from_numpy(foreground).float()
-        return F.avg_pool2d(foreground, kernel_size=8)
-
     def __call__(self, dataset_dict):
         dataset_dict = copy.deepcopy(dataset_dict)  # it will be modified by code below
         image = utils.read_image(dataset_dict["file_name"], format=self.img_format)
@@ -148,13 +128,6 @@ class RefCOCOMapper:
         # Therefore it's important to use torch.Tensor.
         dataset_dict["image"] = torch.as_tensor(np.ascontiguousarray(image.transpose(2, 0, 1)))
         dataset_dict["padding_mask"] = torch.as_tensor(np.ascontiguousarray(padding_mask))
-
-        image_annotations = dataset_dict.pop("image_annotations")
-        if self.is_train:
-            dataset_dict["visual_prior_targets"] = self._visual_prior_targets(
-                image_annotations, dataset_dict["height"], dataset_dict["width"],
-                transforms, image_shape,
-            )
 
         # USER: Implement additional transformations if you have other types of data
         annos = [

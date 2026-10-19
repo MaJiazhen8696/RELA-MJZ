@@ -42,6 +42,7 @@ def add_maskformer2_config(cfg):
     cfg.MODEL.MASK_FORMER.EMPTY_CLASS_WEIGHT = 0.1
     cfg.MODEL.MASK_FORMER.NO_TARGET_WEIGHT = 2.5
     cfg.MODEL.MASK_FORMER.TEXT_CATEGORY_WEIGHT = 1.0
+    cfg.MODEL.MASK_FORMER.VISUAL_PRIOR_WEIGHT = 1.0
 
     # transformer config
     cfg.MODEL.MASK_FORMER.NHEADS = 8

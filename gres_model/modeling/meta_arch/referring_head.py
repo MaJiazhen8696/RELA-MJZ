@@ -48,10 +48,7 @@ class ReferringHead(nn.Module):
         self,
         input_shape: Dict[str, ShapeSpec],
         *,
-        num_classes: int,
         pixel_decoder: nn.Module,
-        loss_weight: float = 1.0,
-        ignore_value: int = -1,
         # extra parameters
         transformer_predictor: nn.Module,
         transformer_in_feature: str,
@@ -60,10 +57,7 @@ class ReferringHead(nn.Module):
         NOTE: this interface is experimental.
         Args:
             input_shape: shapes (channels and stride) of the input features
-            num_classes: number of classes to predict
             pixel_decoder: the pixel decoder module
-            loss_weight: loss weight
-            ignore_value: category id to be ignored during training.
             transformer_predictor: the transformer decoder that makes prediction
             transformer_in_feature: input feature name to the transformer_predictor
         """
@@ -73,15 +67,11 @@ class ReferringHead(nn.Module):
         feature_strides = [v.stride for k, v in input_shape]
         feature_channels = [v.channels for k, v in input_shape]
 
-        self.ignore_value = ignore_value
         self.common_stride = 4
-        self.loss_weight = loss_weight
 
         self.pixel_decoder = pixel_decoder
         self.predictor = transformer_predictor
         self.transformer_in_feature = transformer_in_feature
-
-        self.num_classes = num_classes
 
     @classmethod
     def from_config(cls, cfg, input_shape: Dict[str, ShapeSpec]):
@@ -95,10 +85,7 @@ class ReferringHead(nn.Module):
             "input_shape": {
                 k: v for k, v in input_shape.items() if k in cfg.MODEL.SEM_SEG_HEAD.IN_FEATURES
             },
-            "ignore_value": cfg.MODEL.SEM_SEG_HEAD.IGNORE_VALUE,
-            "num_classes": cfg.MODEL.SEM_SEG_HEAD.NUM_CLASSES,
             "pixel_decoder": build_pixel_decoder(cfg, input_shape),
-            "loss_weight": cfg.MODEL.SEM_SEG_HEAD.LOSS_WEIGHT,
             "transformer_in_feature": cfg.MODEL.MASK_FORMER.TRANSFORMER_IN_FEATURE,
             "transformer_predictor": build_transformer_decoder(
                 cfg,
@@ -107,10 +94,10 @@ class ReferringHead(nn.Module):
             ),
         }
 
-    def forward(self, features, lang_feat, lang_mask, category_weights):
-        return self.layers(features, lang_feat, lang_mask, category_weights)
+    def forward(self, features, lang_feat, lang_mask):
+        return self.layers(features, lang_feat, lang_mask)
 
-    def layers(self, features, lang_feat, lang_mask, category_weights):
+    def layers(self, features, lang_feat, lang_mask):
         mask_features, _, multi_scale_features = self.pixel_decoder.forward_features(features)
         if self.transformer_in_feature == "multi_scale_pixel_decoder":
             predictions = self.predictor(
@@ -118,6 +105,5 @@ class ReferringHead(nn.Module):
                 mask_features,
                 lang_feat,
                 lang_mask,
-                category_weights,
             )
         return predictions

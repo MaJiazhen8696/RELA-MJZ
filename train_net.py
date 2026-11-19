@@ -82,7 +82,7 @@ class Trainer(DefaultTrainer):
     def build_test_loader(cls, cfg, dataset_name):
         assert cfg.INPUT.DATASET_MAPPER_NAME == "refcoco"
         mapper = RefCOCOMapper(cfg, False)
-        return build_detection_test_loader(cfg, dataset_name, mapper=mapper)
+        return build_detection_test_loader(cfg, dataset_name, mapper=mapper, batch_size=1)
 
     @classmethod
     def build_lr_scheduler(cls, cfg, optimizer):

@@ -8,11 +8,9 @@ from torch.nn import functional as F
 from transformers import BertModel
 
 from detectron2.config import configurable
-from detectron2.data import MetadataCatalog
 from detectron2.modeling import META_ARCH_REGISTRY, build_backbone, build_sem_seg_head
 from detectron2.modeling.backbone import Backbone
 from detectron2.structures import ImageList
-from detectron2.utils.events import get_event_storage
 from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.criterion import ReferringCriterion
@@ -31,20 +29,11 @@ class GRES(nn.Module):
         num_queries: int,
         object_mask_threshold: float,
         no_target_threshold: float,
-        overlap_threshold: float,
-        metadata,
         size_divisibility: int,
-        sem_seg_postprocess_before_inference: bool,
         pixel_mean: Tuple[float],
         pixel_std: Tuple[float],
-        # inference
-        semantic_on: bool,
-        panoptic_on: bool,
-        instance_on: bool,
-        test_topk_per_image: int,
         lang_backbone: nn.Module,
         single_target_text_swap_prob: float,
-        gt_category_decay_iters: float,
     ):
 
         super().__init__()
@@ -52,40 +41,22 @@ class GRES(nn.Module):
         self.sem_seg_head = sem_seg_head
         self.criterion = criterion
         self.num_queries = num_queries
-        self.overlap_threshold = overlap_threshold
         self.object_mask_threshold = object_mask_threshold
         self.no_target_logit_threshold = math.log(no_target_threshold / (1.0 - no_target_threshold))
         category_to_superclass = torch.full((max(COCO_TO_SUPERCLASS) + 1,), -1, dtype=torch.long)
         for category_id, superclass_id in COCO_TO_SUPERCLASS.items():
             category_to_superclass[category_id] = superclass_id
         self.register_buffer("category_to_superclass", category_to_superclass, False)
-        self.metadata = metadata
         if size_divisibility < 0:
             # use backbone size_divisibility if not set
             size_divisibility = self.backbone.size_divisibility
         self.size_divisibility = size_divisibility
-        self.sem_seg_postprocess_before_inference = sem_seg_postprocess_before_inference
         self.register_buffer("pixel_mean", torch.Tensor(pixel_mean).view(-1, 1, 1), False)
         self.register_buffer("pixel_std", torch.Tensor(pixel_std).view(-1, 1, 1), False)
 
-        # additional args
-        self.semantic_on = semantic_on
-        self.instance_on = instance_on
-        self.panoptic_on = panoptic_on
-        self.test_topk_per_image = test_topk_per_image
-
-        if not self.semantic_on:
-            assert self.sem_seg_postprocess_before_inference
-
         # language backbone
         self.text_encoder = lang_backbone
-        self.text_category_head = nn.Sequential(
-            nn.Linear(lang_backbone.config.hidden_size, 128),
-            nn.GELU(),
-            nn.Linear(128, num_queries),
-        )
         self.single_target_text_swap_prob = single_target_text_swap_prob
-        self.gt_category_decay_iters = gt_category_decay_iters
 
     @classmethod
     def from_config(cls, cfg):
@@ -117,24 +88,11 @@ class GRES(nn.Module):
             "num_queries": cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES,
             "object_mask_threshold": cfg.MODEL.MASK_FORMER.TEST.OBJECT_MASK_THRESHOLD,
             "no_target_threshold": cfg.MODEL.MASK_FORMER.TEST.NO_TARGET_THRESHOLD,
-            "overlap_threshold": cfg.MODEL.MASK_FORMER.TEST.OVERLAP_THRESHOLD,
-            "metadata": MetadataCatalog.get(cfg.DATASETS.TRAIN[0]),
             "size_divisibility": cfg.MODEL.MASK_FORMER.SIZE_DIVISIBILITY,
-            "sem_seg_postprocess_before_inference": (
-                cfg.MODEL.MASK_FORMER.TEST.SEM_SEG_POSTPROCESSING_BEFORE_INFERENCE
-                or cfg.MODEL.MASK_FORMER.TEST.PANOPTIC_ON
-                or cfg.MODEL.MASK_FORMER.TEST.INSTANCE_ON
-            ),
             "pixel_mean": cfg.MODEL.PIXEL_MEAN,
             "pixel_std": cfg.MODEL.PIXEL_STD,
-            # inference
-            "semantic_on": cfg.MODEL.MASK_FORMER.TEST.SEMANTIC_ON,
-            "instance_on": cfg.MODEL.MASK_FORMER.TEST.INSTANCE_ON,
-            "panoptic_on": cfg.MODEL.MASK_FORMER.TEST.PANOPTIC_ON,
-            "test_topk_per_image": cfg.TEST.DETECTIONS_PER_IMAGE,
             "lang_backbone": text_encoder,
             "single_target_text_swap_prob": cfg.REFERRING.SINGLE_TARGET_TEXT_SWAP_PROB,
-            "gt_category_decay_iters": 0.3 * cfg.SOLVER.MAX_ITER,
         }
 
     @property
@@ -159,28 +117,15 @@ class GRES(nn.Module):
 
         lang_output = self.text_encoder(lang_emb, attention_mask=lang_mask)
         lang_feat = lang_output.last_hidden_state
-        text_category_logits = self.text_category_head(lang_feat[:, 0, :])
-        category_weights = F.logsigmoid(text_category_logits.float()).softmax(dim=-1)
-
-        if self.training:
-            targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
-            gt_ratio = 0.2 * max(1.0 - get_event_storage().iter / self.gt_category_decay_iters, 0.0)
-            if gt_ratio > 0:
-                positive = ~torch.stack([target["empty"] for target in targets])
-                gt_weights = torch.stack([target["text_category_labels"] for target in targets])[positive]
-                gt_weights = gt_weights / gt_weights.sum(dim=-1, keepdim=True)
-                mixed_weights = category_weights.clone()
-                mixed_weights[positive] = (1.0 - gt_ratio) * category_weights[positive] + gt_ratio * gt_weights
-                category_weights = mixed_weights
 
         lang_feat = lang_feat.permute(0, 2, 1)  # (B, 768, N_l) to make Conv1d happy
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask, category_weights)
-        outputs["text_category_logits"] = text_category_logits
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask)
 
         if self.training:
+            targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
             losses = self.criterion(outputs, targets)
 
             for k in losses:

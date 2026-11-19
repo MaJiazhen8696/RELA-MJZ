@@ -1,6 +1,7 @@
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
@@ -136,18 +137,18 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                 for _ in range(self.num_feature_levels)
             ]
         )
-        self.route_mlp = MLP(
-            self.num_feature_levels * hidden_dim,
-            self.num_feature_levels * hidden_dim,
-            self.num_feature_levels * hidden_dim,
-            2,
-        )
         self.final_norm = nn.LayerNorm(hidden_dim)
         self.final_mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
+        self.no_target_query_proj = nn.Linear(hidden_dim, hidden_dim)
         self.no_target_head = nn.Sequential(
             nn.Linear(2 * hidden_dim, 128),
             nn.GELU(),
             nn.Linear(128, 1),
+        )
+        self.text_category_head = nn.Sequential(
+            nn.Linear(self.lang_proj.in_features, 128),
+            nn.GELU(),
+            nn.Linear(128, num_queries),
         )
 
     @classmethod
@@ -168,7 +169,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask, category_weights):
+    def forward(self, x, mask_features, lang_feat, lang_mask):
         src = []
         pos = []
         size_list = []
@@ -184,7 +185,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         _, bs, _ = src[0].shape
 
-        query_feats = []
         query_masks_list = []
 
 
@@ -195,9 +195,16 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         query_pos = self.query_pos.weight.unsqueeze(1).repeat(1, bs, 1)
         query_content = self.query_content.weight.unsqueeze(1).repeat(1, bs, 1)
 
+        ##################################################################################
+        
+        text_category_logits = self.text_category_head(lang_feat[:, :, 0])
+        category_weights = F.logsigmoid(text_category_logits.detach().float()).softmax(dim=-1)
+
         lang_padding_mask = ~lang_mask.squeeze(-1).bool()
         proj_lang_feat = self.lang_proj(lang_feat.permute(0, 2, 1))
-        
+
+        ##################################################################################
+
         query_content, _ = self.query_lang_att_layer(
             query_content,
             proj_lang_feat.permute(1, 0, 2),
@@ -228,25 +235,27 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
                 query_content = self.ffn_layers[decoder_round][level_index](query_content)
 
-            query_feats.append(query_content)
             query_masks_list.append( self.forward_mask_heads(query_content, src[level_index], size_list[level_index], level_index,) )
 
 
         ##################################################################################
 
 
-        qs = torch.stack([query_feat.transpose(0, 1) for query_feat in query_feats], dim=2)
-        route_logits = self.route_mlp( qs.flatten(2) ).reshape(bs, self.num_queries, self.num_feature_levels, -1)
-        route_weights = route_logits.softmax(dim=2)
-        q_fused = self.final_norm((route_weights * qs).sum(dim=2))
-        final_mask_embed = self.final_mask_embed(q_fused)
+        final_query = self.final_norm(query_content.transpose(0, 1))
+        final_mask_embed = self.final_mask_embed(final_query)
         final_masks = torch.einsum("bqc,bchw->bqhw", final_mask_embed, mask_features)
 
         ##################################################################################
 
         text_weights = lang_mask.to(proj_lang_feat.dtype)
         text_feature = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)
-        query_feature = (q_fused * category_weights.to(q_fused.dtype).unsqueeze(-1)).sum(dim=1)
+
+        no_target_features = self.no_target_query_proj(final_query)
+        
+        query_feature = (
+            no_target_features * category_weights.to(no_target_features.dtype).unsqueeze(-1)
+        ).sum(dim=1)
+
         no_target_logits = self.no_target_head(
             torch.cat([query_feature, text_feature], dim=-1)
         ).squeeze(-1)
@@ -256,6 +265,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             'query_masks': final_masks,
             'aux_query_masks': query_masks_list,
             'no_target_logits': no_target_logits,
+            'text_category_logits': text_category_logits,
         }
         return out
 

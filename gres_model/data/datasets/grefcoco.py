@@ -125,6 +125,12 @@ def load_grefcoco_json(refer_root, dataset_name, splitby, split, image_root, ext
                     obj.append(ann)
 
         record["annotations"] = obj
+        if split == "train":
+            image_obj = []
+            for anno_dict in refer_api.imgToAnns[image_id]:
+                ann = _build_annotation(anno_dict, image_id)
+                image_obj.append(copy.deepcopy(ann))
+            record["image_annotations"] = image_obj
         # Process referring expressions
         sents = ref_dict['sentences']
         for sent in sents:

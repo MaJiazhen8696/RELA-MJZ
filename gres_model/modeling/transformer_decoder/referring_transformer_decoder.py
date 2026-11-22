@@ -1,7 +1,6 @@
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
@@ -139,12 +138,22 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         )
         self.final_norm = nn.LayerNorm(hidden_dim)
         self.final_mask_embed = MLP(hidden_dim, hidden_dim, mask_dim, 3)
-        self.no_target_query_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.no_target_head = nn.Sequential(
+        self.exist_proj = nn.Linear(mask_dim, hidden_dim)
+
+        self.logit_log_scale = nn.Parameter(torch.zeros(num_queries))
+        self.logit_bias = nn.Parameter(torch.zeros(num_queries))
+        self.exist_head = nn.Sequential(
+            nn.Linear(hidden_dim + 1, 128),
+            nn.GELU(),
+            nn.Linear(128, 1),
+        )
+        self.nt_proj = nn.Linear(mask_dim, hidden_dim)
+        self.nt_head = nn.Sequential(
             nn.Linear(2 * hidden_dim, 128),
             nn.GELU(),
             nn.Linear(128, 1),
         )
+        
         self.text_category_head = nn.Sequential(
             nn.Linear(self.lang_proj.in_features, 128),
             nn.GELU(),
@@ -198,7 +207,6 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ##################################################################################
         
         text_category_logits = self.text_category_head(lang_feat[:, :, 0])
-        category_weights = F.logsigmoid(text_category_logits.detach().float()).softmax(dim=-1)
 
         lang_padding_mask = ~lang_mask.squeeze(-1).bool()
         proj_lang_feat = self.lang_proj(lang_feat.permute(0, 2, 1))
@@ -247,24 +255,35 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         ##################################################################################
 
-        text_weights = lang_mask.to(proj_lang_feat.dtype)
-        text_feature = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)
+        category_logits = text_category_logits.detach().float() * self.logit_log_scale.exp() + self.logit_bias
+        exist_feat = self.exist_proj(final_mask_embed)
+        exist_input = torch.cat(
+            [
+                exist_feat,
+                category_logits.to(exist_feat.dtype).unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+        exist_logits = self.exist_head(exist_input).squeeze(-1)
 
-        no_target_features = self.no_target_query_proj(final_query)
+        nt_feat = self.nt_proj(final_mask_embed)
         
-        query_feature = (
-            no_target_features * category_weights.to(no_target_features.dtype).unsqueeze(-1)
-        ).sum(dim=1)
+        top_logits, top_indices = exist_logits.detach().topk(3, dim=-1)
+        top_feat = torch.gather( nt_feat,1,top_indices.unsqueeze(-1).expand(-1, -1, nt_feat.shape[-1]) )
+        top_weights = top_logits.sigmoid().to(nt_feat.dtype)
+        
+        query_feat = (top_feat * top_weights.unsqueeze(-1)).mean(dim=1)
 
-        no_target_logits = self.no_target_head(
-            torch.cat([query_feature, text_feature], dim=-1)
-        ).squeeze(-1)
+        text_weights = lang_mask.to(proj_lang_feat.dtype)
+        text_feat = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)
+        nt_logits = self.nt_head(torch.cat([query_feat, text_feat], dim=-1)).squeeze(-1)
 
         ##################################################################################
         out = {
             'query_masks': final_masks,
             'aux_query_masks': query_masks_list,
-            'no_target_logits': no_target_logits,
+            'category_existence_logits': exist_logits,
+            'no_target_logits': nt_logits,
             'text_category_logits': text_category_logits,
         }
         return out

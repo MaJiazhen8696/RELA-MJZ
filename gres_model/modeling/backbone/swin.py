@@ -467,7 +467,7 @@ class MultiModalSwinTransformer(nn.Module):
         outs = {}
         for i in range(self.num_layers):
             layer = self.layers[i]
-            x_out, H, W, x, Wh, Ww = layer(x, Wh, Ww, l, l_mask)
+            x_out, visual_out, H, W, x, Wh, Ww = layer(x, Wh, Ww, l, l_mask)
 
             if i in self.out_indices:
                 norm_layer = getattr(self, f'norm{i}')
@@ -475,6 +475,9 @@ class MultiModalSwinTransformer(nn.Module):
 
                 out = x_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
                 outs["res{}".format(i + 2)] = out
+                if i > 0:
+                    visual_out = visual_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
+                    outs["vis{}".format(i + 2)] = visual_out.detach()
 
         return outs
 
@@ -586,6 +589,8 @@ class MMBasicLayer(nn.Module):
             else:
                 x = blk(x, attn_mask)  # output of a Block has shape (B, H*W, dim)
 
+        visual_x = x
+
         # PWAM fusion
         x_residual = self.fusion(x, l, l_mask)
 
@@ -596,9 +601,9 @@ class MMBasicLayer(nn.Module):
             x = x + (self.res_gate(x_residual) * x_residual)
             x_down = self.downsample(x, H, W)
             Wh, Ww = (H + 1) // 2, (W + 1) // 2
-            return x_residual, H, W, x_down, Wh, Ww
+            return x_residual, visual_x, H, W, x_down, Wh, Ww
         else:
-            return x_residual, H, W, None, H, W
+            return x_residual, visual_x, H, W, None, H, W
 
 
 class PWAM(nn.Module):
@@ -782,7 +787,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         outputs = {}
         y = super().forward(x, l, l_mask)
         for k in y.keys():
-            if k in self._out_features:
+            if k in self._out_features or k.startswith("vis"):
                 outputs[k] = y[k]
         return outputs
 

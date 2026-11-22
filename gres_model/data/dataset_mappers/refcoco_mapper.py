@@ -154,7 +154,17 @@ class RefCOCOMapper:
             instances.gt_masks = gt_masks
 
         if self.is_train:
+            image_annos = [
+                utils.transform_instance_annotations(obj, transforms, image_shape)
+                for obj in dataset_dict.pop("image_annotations")
+                if obj["iscrowd"] == 0
+            ]
+            image_instances = utils.annotations_to_instances(image_annos, image_shape)
+            h, w = image_instances.image_size
+            image_masks = convert_coco_poly_to_mask(image_instances.gt_masks.polygons, h, w)
+            image_instances.gt_masks = image_masks
             dataset_dict["instances"] = instances
+            dataset_dict["image_instances"] = image_instances
         else:
             dataset_dict["gt_mask"] = gt_masks
             dataset_dict["gt_classes"] = instances.gt_classes

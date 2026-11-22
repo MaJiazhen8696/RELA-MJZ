@@ -15,6 +15,7 @@ from detectron2.utils.memory import retry_if_cuda_oom
 
 from .modeling.criterion import ReferringCriterion
 from .modeling.categories import COCO_TO_SUPERCLASS
+from .modeling.category_spatial_head import CategorySpatialHead
 
 
 @META_ARCH_REGISTRY.register()
@@ -25,9 +26,11 @@ class GRES(nn.Module):
         *,
         backbone: Backbone,
         sem_seg_head: nn.Module,
+        category_spatial_head: nn.Module,
         criterion: nn.Module,
         num_queries: int,
         object_mask_threshold: float,
+        category_existence_threshold: float,
         no_target_threshold: float,
         size_divisibility: int,
         pixel_mean: Tuple[float],
@@ -39,10 +42,16 @@ class GRES(nn.Module):
         super().__init__()
         self.backbone = backbone
         self.sem_seg_head = sem_seg_head
+        self.category_spatial_head = category_spatial_head
         self.criterion = criterion
         self.num_queries = num_queries
         self.object_mask_threshold = object_mask_threshold
-        self.no_target_logit_threshold = math.log(no_target_threshold / (1.0 - no_target_threshold))
+        self.cate_exist_logit_threshold = math.log(
+            category_existence_threshold / (1.0 - category_existence_threshold)
+        )
+        self.no_target_logit_threshold = math.log(
+            no_target_threshold / (1.0 - no_target_threshold)
+        )
         category_to_superclass = torch.full((max(COCO_TO_SUPERCLASS) + 1,), -1, dtype=torch.long)
         for category_id, superclass_id in COCO_TO_SUPERCLASS.items():
             category_to_superclass[category_id] = superclass_id
@@ -72,21 +81,27 @@ class GRES(nn.Module):
             "loss_category_bce": cfg.MODEL.MASK_FORMER.MASK_WEIGHT,
             "loss_aux_dice": cfg.MODEL.MASK_FORMER.AUX_DICE_WEIGHT,
             "loss_aux_bce": cfg.MODEL.MASK_FORMER.AUX_MASK_WEIGHT,
+            "loss_category_existence": cfg.MODEL.MASK_FORMER.CATEGORY_EXISTENCE_WEIGHT,
             "loss_no_target": cfg.MODEL.MASK_FORMER.NO_TARGET_WEIGHT,
             "loss_text_category": cfg.MODEL.MASK_FORMER.TEXT_CATEGORY_WEIGHT,
+            "loss_category_spatial_bce": cfg.MODEL.MASK_FORMER.CATEGORY_SPATIAL_BCE_WEIGHT,
+            "loss_category_spatial_dice": cfg.MODEL.MASK_FORMER.CATEGORY_SPATIAL_DICE_WEIGHT,
         }
 
-        criterion = ReferringCriterion(
-            weight_dict=weight_dict,
-            empty_class_weight=cfg.MODEL.MASK_FORMER.EMPTY_CLASS_WEIGHT,
-        )
+        criterion = ReferringCriterion(weight_dict=weight_dict)
 
         return {
             "backbone": backbone,
             "sem_seg_head": sem_seg_head,
+            "category_spatial_head": CategorySpatialHead(
+                backbone.output_shape(),
+                cfg.MODEL.MASK_FORMER.HIDDEN_DIM,
+                cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES,
+            ),
             "criterion": criterion,
             "num_queries": cfg.MODEL.MASK_FORMER.NUM_OBJECT_QUERIES,
             "object_mask_threshold": cfg.MODEL.MASK_FORMER.TEST.OBJECT_MASK_THRESHOLD,
+            "category_existence_threshold": cfg.MODEL.MASK_FORMER.TEST.CATEGORY_EXISTENCE_THRESHOLD,
             "no_target_threshold": cfg.MODEL.MASK_FORMER.TEST.NO_TARGET_THRESHOLD,
             "size_divisibility": cfg.MODEL.MASK_FORMER.SIZE_DIVISIBILITY,
             "pixel_mean": cfg.MODEL.PIXEL_MEAN,
@@ -123,6 +138,7 @@ class GRES(nn.Module):
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
         outputs = self.sem_seg_head(features, lang_feat, lang_mask)
+        outputs["category_spatial_logits"] = self.category_spatial_head(features)
 
         if self.training:
             targets = self.prepare_targets(batched_inputs, images, augmented_no_target)
@@ -141,26 +157,35 @@ class GRES(nn.Module):
                 align_corners=False,
             )
 
-            no_target_pred_results = outputs["no_target_logits"]
+            category_existence_results = outputs["category_existence_logits"]
+            no_target_results = outputs["no_target_logits"]
             text_category_probs = outputs["text_category_logits"].float().sigmoid()
+            category_spatial_results = outputs["category_spatial_logits"]
 
             del outputs
 
             processed_results = []
-            for mask_pred_result, no_target_pred_result, category_probs, image_size in zip(
+            for mask_pred_result, category_existence_result, no_target_result, category_probs, category_spatial_result, image_size in zip(
                 mask_pred_results,
-                no_target_pred_results,
+                category_existence_results,
+                no_target_results,
                 text_category_probs,
+                category_spatial_results,
                 images.image_sizes,
             ):
                 processed_results.append({})
                 r, nt = retry_if_cuda_oom(self.refer_inference)(
                     mask_pred_result[:, :image_size[0], :image_size[1]],
-                    no_target_pred_result,
+                    category_existence_result,
+                    no_target_result,
                 )
                 processed_results[-1]["ref_seg"] = r
                 processed_results[-1]["nt_label"] = nt
                 processed_results[-1]["text_category_probs"] = category_probs
+                processed_results[-1]["category_existence_probs"] = category_existence_result.float().sigmoid()
+                processed_results[-1]["category_spatial_logits"] = category_spatial_result[
+                    :, :math.ceil(image_size[0] / 8), :math.ceil(image_size[1] / 8)
+                ]
 
             return processed_results
 
@@ -206,14 +231,19 @@ class GRES(nn.Module):
 
         for index, data_per_image in enumerate(batched_inputs):
             targets_per_image = data_per_image['instances'].to(self.device)
+            image_instances = data_per_image['image_instances'].to(self.device)
             gt_masks = targets_per_image.gt_masks
             category_ids = targets_per_image.gt_classes
+            image_gt_masks = image_instances.gt_masks
+            image_category_ids = image_instances.gt_classes
             if augmented_no_target[index]:
                 gt_masks = gt_masks[:0]
                 category_ids = category_ids[:0]
             superclass_ids = self.category_to_superclass[category_ids]
+            image_superclass_ids = self.category_to_superclass[image_category_ids]
             text_category_labels = torch.zeros(self.num_queries, device=self.device)
             text_category_labels[superclass_ids] = 1.0
+
             class_masks = torch.zeros(
                 (self.num_queries, h_pad, w_pad), dtype=torch.bool, device=self.device,
             )
@@ -221,8 +251,18 @@ class GRES(nn.Module):
                 class_masks[superclass_id, :gt_masks.shape[1], :gt_masks.shape[2]] = (
                     gt_masks[superclass_ids == superclass_id].bool().any(dim=0)
                 )
+
+            category_spatial_masks = torch.zeros(
+                (self.num_queries, h_pad, w_pad), dtype=torch.bool, device=self.device,
+            )
+            for superclass_id in range(self.num_queries):
+                category_spatial_masks[
+                    superclass_id, :image_gt_masks.shape[1], :image_gt_masks.shape[2]
+                ] = image_gt_masks[image_superclass_ids == superclass_id].bool().any(dim=0)
+            
             new_targets.append({
                 "masks": class_masks,
+                "category_spatial_masks": category_spatial_masks,
                 "text_category_labels": text_category_labels,
                 "empty": torch.tensor(
                     data_per_image['empty'] or augmented_no_target[index],
@@ -231,9 +271,13 @@ class GRES(nn.Module):
             })
         return new_targets
 
-    def refer_inference(self, query_masks, no_target_logit):
-        mask_pred = (query_masks.sigmoid() > self.object_mask_threshold).any(dim=0, keepdim=True)
+    def refer_inference(self, query_masks, category_existence_logits, no_target_logit):
+        category_present = category_existence_logits >= self.cate_exist_logit_threshold
+        mask_pred = (
+            (query_masks.sigmoid() > self.object_mask_threshold)
+            & category_present[:, None, None]
+        ).any(dim=0, keepdim=True).to(query_masks.dtype)
         no_target_score = no_target_logit - self.no_target_logit_threshold
-        mask_pred = (mask_pred & (no_target_score <= 0)).to(query_masks.dtype)
+        mask_pred = mask_pred * (no_target_score <= 0).to(mask_pred.dtype)
         nt_pred = torch.stack([torch.zeros_like(no_target_score), no_target_score])
         return mask_pred, nt_pred

@@ -1,5 +1,6 @@
 _BASE_: referring_R50.yaml
 MODEL:
+  VIS_ON: False
   BACKBONE:
     NAME: "D2SwinTransformer"
   SWIN:
@@ -14,7 +15,16 @@ MODEL:
   WEIGHTS: "model/pretrained/swin_base_patch4_window12_384_22k.pkl"
   PIXEL_MEAN: [123.675, 116.280, 103.530]
   PIXEL_STD: [58.395, 57.120, 57.375]
-  
+  MASK_FORMER:
+    CATEGORY_SPATIAL_BCE_WEIGHT: 1.0
+    CATEGORY_SPATIAL_DICE_WEIGHT: 1.0
+    TEST:
+      TARGET_THRESHOLD: 0.8
+
+REFERRING:
+  TEXT_SWAP_ON: True
+  TEXT_SWAP_PROB: 0.05
+
 SOLVER:
   IMS_PER_BATCH: 40
   BASE_LR: 0.00001

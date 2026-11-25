@@ -1,6 +1,7 @@
 import time
 import copy
 import logging
+import random
 
 import numpy as np
 import torch
@@ -11,6 +12,8 @@ from detectron2.data import transforms as T
 
 from transformers import BertTokenizer
 from pycocotools import mask as coco_mask
+
+from ...modeling.categories import COCO_TO_SUPERCLASS, SUPERCLASS_NAMES
 
 __all__ = ["RefCOCOMapper"]
 
@@ -68,6 +71,10 @@ class RefCOCOMapper:
         image_format,
         bert_type,
         max_tokens,
+        vis_on,
+        text_swap_on,
+        text_swap_prob,
+        text_sources,
         merge=True
     ):
         self.is_train = is_train
@@ -79,6 +86,10 @@ class RefCOCOMapper:
 
         self.bert_type = bert_type
         self.max_tokens = max_tokens
+        self.vis_on = vis_on
+        self.text_swap_on = text_swap_on
+        self.text_swap_prob = text_swap_prob
+        self.text_sources = text_sources
         logging.getLogger(__name__).info(
             "Loading BERT tokenizer: {}...".format(self.bert_type)
         )
@@ -100,8 +111,33 @@ class RefCOCOMapper:
             "image_format": cfg.INPUT.FORMAT,
             "bert_type": cfg.REFERRING.BERT_TYPE,
             "max_tokens": cfg.REFERRING.MAX_TOKENS,
+            "vis_on": cfg.MODEL.VIS_ON,
+            "text_swap_on": cfg.REFERRING.TEXT_SWAP_ON,
+            "text_swap_prob": cfg.REFERRING.TEXT_SWAP_PROB,
+            "text_sources": None,
         }
         return ret
+
+    @staticmethod
+    def build_text_category_labels(record):
+        labels = [0.0] * len(SUPERCLASS_NAMES)
+        if not record["empty"]:
+            for annotation in record["annotations"]:
+                labels[COCO_TO_SUPERCLASS[annotation["category_id"]]] = 1.0
+        return tuple(labels)
+
+    @classmethod
+    def build_text_sources(cls, train_records):
+        text_sources = []
+        for record in train_records:
+            if record["empty"]:
+                continue
+            text_sources.append({
+                "image_id": record["image_id"],
+                "sentence": record["sentence"],
+                "text_category_labels": cls.build_text_category_labels(record),
+            })
+        return text_sources
 
     @staticmethod
     def _merge_masks(x):
@@ -109,6 +145,21 @@ class RefCOCOMapper:
 
     def __call__(self, dataset_dict):
         dataset_dict = copy.deepcopy(dataset_dict)  # it will be modified by code below
+        text_category_labels = self.build_text_category_labels(dataset_dict)
+        text_category_valid = not dataset_dict["empty"]
+
+        if self.is_train and self.text_swap_on and not dataset_dict["empty"] and random.random() < self.text_swap_prob:
+            source = random.choice(self.text_sources)
+            while source["image_id"] == dataset_dict["image_id"]:
+                source = random.choice(self.text_sources)
+            dataset_dict["sentence"] = source["sentence"]
+            dataset_dict["annotations"] = []
+            dataset_dict["empty"] = True
+            text_category_labels = source["text_category_labels"]
+            text_category_valid = True
+
+        dataset_dict["text_category_labels"] = torch.tensor(text_category_labels, dtype=torch.float32)
+        dataset_dict["text_category_valid"] = torch.tensor(text_category_valid, dtype=torch.bool)
         image = utils.read_image(dataset_dict["file_name"], format=self.img_format)
         utils.check_image_size(dataset_dict, image)
 
@@ -154,17 +205,20 @@ class RefCOCOMapper:
             instances.gt_masks = gt_masks
 
         if self.is_train:
-            image_annos = [
-                utils.transform_instance_annotations(obj, transforms, image_shape)
-                for obj in dataset_dict.pop("image_annotations")
-                if obj["iscrowd"] == 0
-            ]
-            image_instances = utils.annotations_to_instances(image_annos, image_shape)
-            h, w = image_instances.image_size
-            image_masks = convert_coco_poly_to_mask(image_instances.gt_masks.polygons, h, w)
-            image_instances.gt_masks = image_masks
             dataset_dict["instances"] = instances
-            dataset_dict["image_instances"] = image_instances
+            if self.vis_on:
+                image_annos = [
+                    utils.transform_instance_annotations(obj, transforms, image_shape)
+                    for obj in dataset_dict.pop("image_annotations")
+                    if obj["iscrowd"] == 0
+                ]
+                image_instances = utils.annotations_to_instances(image_annos, image_shape)
+                h, w = image_instances.image_size
+                image_masks = convert_coco_poly_to_mask(image_instances.gt_masks.polygons, h, w)
+                image_instances.gt_masks = image_masks
+                dataset_dict["image_instances"] = image_instances
+            else:
+                dataset_dict.pop("image_annotations")
         else:
             dataset_dict["gt_mask"] = gt_masks
             dataset_dict["gt_classes"] = instances.gt_classes

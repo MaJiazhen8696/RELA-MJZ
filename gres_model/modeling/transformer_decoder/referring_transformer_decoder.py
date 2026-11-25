@@ -147,8 +147,8 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             nn.GELU(),
             nn.Linear(128, 1),
         )
-        self.nt_proj = nn.Linear(mask_dim, hidden_dim)
-        self.nt_head = nn.Sequential(
+        self.target_proj = nn.Linear(mask_dim, hidden_dim)
+        self.target_head = nn.Sequential(
             nn.Linear(2 * hidden_dim, 128),
             nn.GELU(),
             nn.Linear(128, 1),
@@ -266,24 +266,25 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         )
         exist_logits = self.exist_head(exist_input).squeeze(-1)
 
-        nt_feat = self.nt_proj(final_mask_embed)
+        target_feat = self.target_proj(final_mask_embed)
         
         top_logits, top_indices = exist_logits.detach().topk(3, dim=-1)
-        top_feat = torch.gather( nt_feat,1,top_indices.unsqueeze(-1).expand(-1, -1, nt_feat.shape[-1]) )
-        top_weights = top_logits.sigmoid().to(nt_feat.dtype)
+        top_feat = torch.gather( target_feat,1,top_indices.unsqueeze(-1).expand(-1, -1, target_feat.shape[-1]) )
+        top_weights = top_logits.sigmoid().to(target_feat.dtype)
         
         query_feat = (top_feat * top_weights.unsqueeze(-1)).mean(dim=1)
 
         text_weights = lang_mask.to(proj_lang_feat.dtype)
         text_feat = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)
-        nt_logits = self.nt_head(torch.cat([query_feat, text_feat], dim=-1)).squeeze(-1)
+        
+        target_logits = self.target_head(torch.cat([query_feat, text_feat], dim=-1)).squeeze(-1)
 
         ##################################################################################
         out = {
             'query_masks': final_masks,
             'aux_query_masks': query_masks_list,
             'category_existence_logits': exist_logits,
-            'no_target_logits': nt_logits,
+            'target_logits': target_logits,
             'text_category_logits': text_category_logits,
         }
         return out

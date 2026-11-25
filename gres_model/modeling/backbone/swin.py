@@ -353,7 +353,8 @@ class MultiModalSwinTransformer(nn.Module):
                  frozen_stages=-1,
                  use_checkpoint=False,
                  num_heads_fusion=[1, 1, 1, 1],
-                 fusion_drop=0.0
+                 fusion_drop=0.0,
+                 vis_on=False,
                  ):
         super().__init__()
 
@@ -364,6 +365,7 @@ class MultiModalSwinTransformer(nn.Module):
         self.patch_norm = patch_norm
         self.out_indices = out_indices
         self.frozen_stages = frozen_stages
+        self.vis_on = vis_on
 
         # split image into non-overlapping patches
         self.patch_embed = PatchEmbed(
@@ -475,7 +477,7 @@ class MultiModalSwinTransformer(nn.Module):
 
                 out = x_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
                 outs["res{}".format(i + 2)] = out
-                if i > 0:
+                if i > 0 and self.vis_on:
                     visual_out = visual_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
                     outs["vis{}".format(i + 2)] = visual_out.detach()
 
@@ -738,6 +740,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         ape = cfg.MODEL.SWIN.APE
         patch_norm = cfg.MODEL.SWIN.PATCH_NORM
         use_checkpoint = cfg.MODEL.SWIN.USE_CHECKPOINT
+        vis_on = cfg.MODEL.VIS_ON
 
         super().__init__(
             pretrain_img_size,
@@ -757,6 +760,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
             ape,
             patch_norm,
             use_checkpoint=use_checkpoint,
+            vis_on=vis_on,
         )
 
         self._out_features = cfg.MODEL.SWIN.OUT_FEATURES
@@ -787,7 +791,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         outputs = {}
         y = super().forward(x, l, l_mask)
         for k in y.keys():
-            if k in self._out_features or k.startswith("vis"):
+            if k in self._out_features or self.vis_on and k.startswith("vis"):
                 outputs[k] = y[k]
         return outputs
 

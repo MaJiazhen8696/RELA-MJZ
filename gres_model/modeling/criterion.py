@@ -19,44 +19,53 @@ def dice_loss(logits, targets):
 
 
 class ReferringCriterion(nn.Module):
-    def __init__(self, weight_dict):
+    def __init__(self, weight_dict, vis_on):
         super().__init__()
         self.weight_dict = weight_dict
+        self.vis_on = vis_on
 
     def forward(self, outputs, targets):
         targets = self.prepare_targets(targets)
         mask_bce, mask_dice = self.loss_category_masks(outputs, targets)
         aux_bce, aux_dice = self.loss_aux_masks(outputs, targets)
         category_existence_loss = self.loss_category_existence(outputs, targets)
-        no_target_loss = self.loss_no_target(outputs, targets)
+        target_loss = self.loss_target(outputs, targets)
         text_category_loss = self.loss_text_category(outputs, targets)
-        category_spatial_bce, category_spatial_dice = self.loss_category_spatial(outputs, targets)
-
-        return {
+        losses = {
             "loss_category_bce": mask_bce,
             "loss_category_dice": mask_dice,
 
             "loss_aux_bce": aux_bce,
             "loss_aux_dice": aux_dice,
 
-            "loss_category_spatial_bce": category_spatial_bce,
-            "loss_category_spatial_dice": category_spatial_dice,
-
             "loss_category_existence": category_existence_loss,
-            "loss_no_target": no_target_loss,
+            "loss_target": target_loss,
             "loss_text_category": text_category_loss,
         }
+        if self.vis_on:
+            spatial_bce, spatial_dice = self.loss_category_spatial(outputs, targets)
+            losses["loss_category_spatial_bce"] = spatial_bce
+            losses["loss_category_spatial_dice"] = spatial_dice
+        return losses
 
     def prepare_targets(self, targets):
         mask_targets = torch.stack([target["masks"] for target in targets]).float()
-        category_spatial_targets = torch.stack( [target["category_spatial_masks"] for target in targets] ).float()
-        return {
+        prepared = {
             "masks": mask_targets,
-            "category_spatial_masks": category_spatial_targets,
             "present": mask_targets.flatten(2).any(dim=-1).float(),
-            "no_target_labels": torch.stack([target["empty"] for target in targets]).float(),
+            "target_labels": 1.0 - torch.stack(
+                [target["empty"] for target in targets]
+            ).float(),
             "text_category_labels": torch.stack([target["text_category_labels"] for target in targets]),
+            "text_category_valid": torch.stack(
+                [target["text_category_valid"] for target in targets]
+            ).float(),
         }
+        if self.vis_on:
+            prepared["category_spatial_masks"] = torch.stack(
+                [target["category_spatial_masks"] for target in targets]
+            ).float()
+        return prepared
 
     def loss_present_masks(self, logits, mask_targets, present):
         present_count = present.sum(dim=-1).clamp(min=1.0)
@@ -121,9 +130,9 @@ class ReferringCriterion(nn.Module):
         negative_loss = (loss * negative).sum(dim=-1) / negative.sum(dim=-1).clamp(min=1.0)
         return (positive_loss + negative_loss).mean()
 
-    def loss_no_target(self, outputs, targets):
+    def loss_target(self, outputs, targets):
         return F.binary_cross_entropy_with_logits(
-            outputs["no_target_logits"].float(), targets["no_target_labels"]
+            outputs["target_logits"].float(), targets["target_labels"]
         )
 
     def loss_text_category(self, outputs, targets):
@@ -131,7 +140,7 @@ class ReferringCriterion(nn.Module):
             outputs["text_category_logits"].float(), targets["text_category_labels"],
             reduction="none",
         ).mean(dim=-1)
-        text_category_valid = 1.0 - targets["no_target_labels"]
+        text_category_valid = targets["text_category_valid"]
         return (
             (text_category_loss * text_category_valid).sum()
             / text_category_valid.sum().clamp(min=1.0)

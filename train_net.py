@@ -28,7 +28,12 @@ import torch.utils.data as torchdata
 import detectron2.utils.comm as comm
 from detectron2.checkpoint import DetectionCheckpointer
 from detectron2.config import get_cfg
-from detectron2.data import MetadataCatalog, build_detection_train_loader, build_detection_test_loader
+from detectron2.data import (
+    MetadataCatalog,
+    build_detection_test_loader,
+    build_detection_train_loader,
+    get_detection_dataset_dicts,
+)
 from detectron2.engine import (
     DefaultTrainer,
     default_argument_parser,
@@ -75,8 +80,17 @@ class Trainer(DefaultTrainer):
     @classmethod
     def build_train_loader(cls, cfg):
         assert cfg.INPUT.DATASET_MAPPER_NAME == "refcoco"
-        mapper = RefCOCOMapper(cfg, True)
-        return build_detection_train_loader(cfg, mapper=mapper)
+        train_records = get_detection_dataset_dicts(
+            cfg.DATASETS.TRAIN,
+            filter_empty=cfg.DATALOADER.FILTER_EMPTY_ANNOTATIONS,
+        )
+        text_sources = None
+        if cfg.REFERRING.TEXT_SWAP_ON:
+            text_sources = RefCOCOMapper.build_text_sources(train_records)
+        mapper = RefCOCOMapper(cfg, True, text_sources=text_sources)
+        return build_detection_train_loader(
+            cfg, mapper=mapper, dataset=train_records
+        )
 
     @classmethod
     def build_test_loader(cls, cfg, dataset_name):

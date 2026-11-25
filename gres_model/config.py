@@ -36,8 +36,9 @@ def add_maskformer2_config(cfg):
     cfg.MODEL.MASK_FORMER.AUX_DICE_WEIGHT = 1.0
     cfg.MODEL.MASK_FORMER.AUX_MASK_WEIGHT = 1.0
     cfg.MODEL.MASK_FORMER.CATEGORY_EXISTENCE_WEIGHT = 2.0
-    cfg.MODEL.MASK_FORMER.NO_TARGET_WEIGHT = 2.0
+    cfg.MODEL.MASK_FORMER.TARGET_WEIGHT = 2.0
     cfg.MODEL.MASK_FORMER.TEXT_CATEGORY_WEIGHT = 1.0
+    cfg.MODEL.VIS_ON = False
     cfg.MODEL.MASK_FORMER.CATEGORY_SPATIAL_BCE_WEIGHT = 1.0
     cfg.MODEL.MASK_FORMER.CATEGORY_SPATIAL_DICE_WEIGHT = 1.0
 
@@ -58,7 +59,7 @@ def add_maskformer2_config(cfg):
     cfg.MODEL.MASK_FORMER.TEST = CN()
     cfg.MODEL.MASK_FORMER.TEST.OBJECT_MASK_THRESHOLD = 0.5
     cfg.MODEL.MASK_FORMER.TEST.CATEGORY_EXISTENCE_THRESHOLD = 0.7
-    cfg.MODEL.MASK_FORMER.TEST.NO_TARGET_THRESHOLD = 0.5
+    cfg.MODEL.MASK_FORMER.TEST.TARGET_THRESHOLD = 0.5
 
     # Sometimes `backbone.size_divisibility` is set to 0 for some backbone (e.g. ResNet)
     # you can use this config to override
@@ -116,4 +117,5 @@ def add_refcoco_config(cfg):
     cfg.REFERRING = CN()
     cfg.REFERRING.BERT_TYPE = "bert-base-uncased"
     cfg.REFERRING.MAX_TOKENS = 20
-    cfg.REFERRING.SINGLE_TARGET_TEXT_SWAP_PROB = 0.05
+    cfg.REFERRING.TEXT_SWAP_ON = False
+    cfg.REFERRING.TEXT_SWAP_PROB = 0.05

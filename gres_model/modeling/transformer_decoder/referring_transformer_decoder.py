@@ -9,6 +9,7 @@ from detectron2.utils.registry import Registry
 from ..categories import SUPERCLASS_NAMES
 from .layer import CrossAttentionLayer, FFNLayer, MLP, SelfAttentionLayer
 from .position_encoding import PositionEmbeddingSine
+from .text_visual_interaction import TextVisualInteraction
 
 TRANSFORMER_DECODER_REGISTRY = Registry("TRANSFORMER_MODULE")
 TRANSFORMER_DECODER_REGISTRY.__doc__ = """
@@ -43,12 +44,15 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         mask_dim: int,
         enforce_input_project: bool,
         masked_attention: bool,
+        text_visual_on: bool,
+        text_visual_dim: int,
     ):
         super().__init__()
 
         assert mask_classification, "Only support mask classification model"
         self.mask_classification = mask_classification
         self.masked_attention = masked_attention
+        self.text_visual_on = text_visual_on
         self.num_heads = nheads
 
         # positional encoding
@@ -119,6 +123,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
             dropout=0.0,
             normalize_before=pre_norm,
         )
+        self.text_visual = TextVisualInteraction(hidden_dim, text_visual_dim) if text_visual_on else None
 
         self.level_embed = nn.Embedding(self.num_feature_levels, hidden_dim)
         self.input_proj = nn.ModuleList()
@@ -175,10 +180,12 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["enforce_input_project"] = cfg.MODEL.MASK_FORMER.ENFORCE_INPUT_PROJ
         ret["mask_dim"] = cfg.MODEL.SEM_SEG_HEAD.MASK_DIM
         ret["masked_attention"] = cfg.MODEL.MASK_FORMER.MASKED_ATTENTION
+        ret["text_visual_on"] = cfg.MODEL.MASK_FORMER.TEXT_VISUAL_ON
+        ret["text_visual_dim"] = cfg.MODEL.SWIN.EMBED_DIM * 8
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask):
+    def forward(self, x, mask_features, lang_feat, lang_mask, pure_visual):
         src = []
         pos = []
         size_list = []
@@ -210,6 +217,11 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         lang_padding_mask = ~lang_mask.squeeze(-1).bool()
         proj_lang_feat = self.lang_proj(lang_feat.permute(0, 2, 1))
+
+        if self.text_visual_on:
+            src[0] = src[0] + self.text_visual(
+                proj_lang_feat, lang_mask, pure_visual, pos[0],
+            )
 
         ##################################################################################
 
@@ -268,11 +280,9 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         target_feat = self.target_proj(final_mask_embed)
         
-        top_logits, top_indices = exist_logits.detach().topk(3, dim=-1)
+        top_indices = exist_logits.detach().topk(3, dim=-1).indices
         top_feat = torch.gather( target_feat,1,top_indices.unsqueeze(-1).expand(-1, -1, target_feat.shape[-1]) )
-        top_weights = top_logits.sigmoid().to(target_feat.dtype)
-        
-        query_feat = (top_feat * top_weights.unsqueeze(-1)).mean(dim=1)
+        query_feat = top_feat.mean(dim=1)
 
         text_weights = lang_mask.to(proj_lang_feat.dtype)
         text_feat = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)

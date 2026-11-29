@@ -355,6 +355,7 @@ class MultiModalSwinTransformer(nn.Module):
                  num_heads_fusion=[1, 1, 1, 1],
                  fusion_drop=0.0,
                  vis_on=False,
+                 text_visual_on=False,
                  ):
         super().__init__()
 
@@ -366,6 +367,7 @@ class MultiModalSwinTransformer(nn.Module):
         self.out_indices = out_indices
         self.frozen_stages = frozen_stages
         self.vis_on = vis_on
+        self.text_visual_on = text_visual_on
 
         # split image into non-overlapping patches
         self.patch_embed = PatchEmbed(
@@ -478,8 +480,12 @@ class MultiModalSwinTransformer(nn.Module):
                 out = x_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
                 outs["res{}".format(i + 2)] = out
                 if i > 0 and self.vis_on:
-                    visual_out = visual_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
-                    outs["vis{}".format(i + 2)] = visual_out.detach()
+                    vis_output = visual_out.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
+                    outs["vis{}".format(i + 2)] = vis_output.detach()
+                if i == self.num_layers - 1 and self.text_visual_on:
+                    pure_visual = norm_layer(visual_out)
+                    pure_visual = pure_visual.view(-1, H, W, self.num_features[i]).permute(0, 3, 1, 2).contiguous()
+                    outs["pure_visual"] = pure_visual
 
         return outs
 
@@ -741,6 +747,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         patch_norm = cfg.MODEL.SWIN.PATCH_NORM
         use_checkpoint = cfg.MODEL.SWIN.USE_CHECKPOINT
         vis_on = cfg.MODEL.VIS_ON
+        text_visual_on = cfg.MODEL.MASK_FORMER.TEXT_VISUAL_ON
 
         super().__init__(
             pretrain_img_size,
@@ -761,6 +768,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
             patch_norm,
             use_checkpoint=use_checkpoint,
             vis_on=vis_on,
+            text_visual_on=text_visual_on,
         )
 
         self._out_features = cfg.MODEL.SWIN.OUT_FEATURES
@@ -791,7 +799,7 @@ class D2SwinTransformer(MultiModalSwinTransformer, Backbone):
         outputs = {}
         y = super().forward(x, l, l_mask)
         for k in y.keys():
-            if k in self._out_features or self.vis_on and k.startswith("vis"):
+            if k in self._out_features or self.vis_on and k.startswith("vis") or self.text_visual_on and k == "pure_visual":
                 outputs[k] = y[k]
         return outputs
 

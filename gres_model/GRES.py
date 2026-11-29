@@ -37,6 +37,8 @@ class GRES(nn.Module):
         pixel_std: Tuple[float],
         lang_backbone: nn.Module,
         vis_on: bool,
+        text_swap_on: bool,
+        text_swap_prob: float,
     ):
 
         super().__init__()
@@ -59,6 +61,8 @@ class GRES(nn.Module):
         # language backbone
         self.text_encoder = lang_backbone
         self.vis_on = vis_on
+        self.text_swap_on = text_swap_on
+        self.text_swap_prob = text_swap_prob
 
     @classmethod
     def from_config(cls, cfg):
@@ -106,6 +110,8 @@ class GRES(nn.Module):
             "pixel_std": cfg.MODEL.PIXEL_STD,
             "lang_backbone": text_encoder,
             "vis_on": vis_on,
+            "text_swap_on": cfg.REFERRING.TEXT_SWAP_ON,
+            "text_swap_prob": cfg.REFERRING.TEXT_SWAP_PROB,
         }
 
     @property
@@ -124,6 +130,10 @@ class GRES(nn.Module):
         lang_mask = [x['lang_mask'].to(self.device) for x in batched_inputs]
         lang_mask = torch.cat(lang_mask, dim=0)
 
+        lang_emb, lang_mask, swapped, sources = self.swap_single_target_text(
+            batched_inputs, lang_emb, lang_mask,
+        )
+
         lang_output = self.text_encoder(lang_emb, attention_mask=lang_mask)
         lang_feat = lang_output.last_hidden_state
 
@@ -138,7 +148,7 @@ class GRES(nn.Module):
             if self.vis_on:
                 outputs["category_spatial_logits"] = self.category_spatial_head(features)
 
-            targets = self.prepare_targets(batched_inputs, images)
+            targets = self.prepare_targets(batched_inputs, images, swapped, sources)
             losses = self.criterion(outputs, targets)
 
             for k in losses:
@@ -180,26 +190,73 @@ class GRES(nn.Module):
 
             return processed_results
 
-    def prepare_targets(self, batched_inputs, images):
+    def swap_single_target_text(self, batched_inputs, lang_emb, lang_mask):
+        swapped = [False] * len(batched_inputs)
+        sources = list(range(len(batched_inputs)))
+        if not self.training or not self.text_swap_on:
+            return lang_emb, lang_mask, swapped, sources
+
+        indices = [
+            index
+            for index, data in enumerate(batched_inputs)
+            if not data["empty"] and len(data["instances"]) == 1
+        ]
+        if len(indices) < 2:
+            return lang_emb, lang_mask, swapped, sources
+
+        indices = torch.tensor(indices, dtype=torch.long, device=lang_emb.device)
+        image_ids = torch.tensor(
+            [batched_inputs[index]["image_id"] for index in indices.tolist()],
+            dtype=torch.long,
+            device=lang_emb.device,
+        )
+        source_mask = image_ids[:, None] != image_ids[None, :]
+        selected_positions = torch.nonzero(
+            (torch.rand(len(indices), device=lang_emb.device) < self.text_swap_prob)
+            & source_mask.any(dim=1),
+            as_tuple=False,
+        ).flatten()
+        if selected_positions.numel() == 0:
+            return lang_emb, lang_mask, swapped, sources
+
+        source_positions = torch.multinomial(
+            source_mask[selected_positions].float(), 1,
+        ).flatten()
+        selected_indices = indices[selected_positions]
+        source_indices = indices[source_positions]
+        lang_emb[selected_indices] = lang_emb[source_indices].clone()
+        lang_mask[selected_indices] = lang_mask[source_indices].clone()
+
+        for index, source in zip(selected_indices.tolist(), source_indices.tolist()):
+            swapped[index] = True
+            sources[index] = source
+
+        return lang_emb, lang_mask, swapped, sources
+
+    def prepare_targets(self, batched_inputs, images, swapped, sources):
         h_pad, w_pad = images.tensor.shape[-2:]
         new_targets = []
 
-        for data_per_image in batched_inputs:
+        for index, data_per_image in enumerate(batched_inputs):
             targets_per_image = data_per_image['instances'].to(self.device)
             gt_masks = targets_per_image.gt_masks
             category_ids = targets_per_image.gt_classes
+            if swapped[index]:
+                gt_masks = gt_masks[:0]
+                category_ids = category_ids[:0]
             superclass_ids = self.category_to_superclass[category_ids]
 
             class_masks = torch.zeros( (self.num_queries, h_pad, w_pad), dtype=torch.bool, device=self.device)
             for superclass_id in range(self.num_queries):
                 class_masks[superclass_id, :gt_masks.shape[1], :gt_masks.shape[2]] = (gt_masks[superclass_ids == superclass_id].bool().any(dim=0))
 
+            text_source = batched_inputs[sources[index]]
             target = {
                 "masks": class_masks,
-                "text_category_labels": data_per_image["text_category_labels"].to(self.device),
-                "text_category_valid": data_per_image["text_category_valid"].to(self.device),
+                "text_category_labels": text_source["text_category_labels"].to(self.device),
+                "text_category_valid": text_source["text_category_valid"].to(self.device),
                 "empty": torch.tensor(
-                    data_per_image['empty'],
+                    data_per_image['empty'] or swapped[index],
                     dtype=torch.bool, device=self.device,
                 ),
             }

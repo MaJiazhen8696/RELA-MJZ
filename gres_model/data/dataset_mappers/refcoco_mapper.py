@@ -1,7 +1,6 @@
 import time
 import copy
 import logging
-import random
 
 import numpy as np
 import torch
@@ -72,9 +71,6 @@ class RefCOCOMapper:
         bert_type,
         max_tokens,
         vis_on,
-        text_swap_on,
-        text_swap_prob,
-        text_sources,
         merge=True
     ):
         self.is_train = is_train
@@ -87,9 +83,6 @@ class RefCOCOMapper:
         self.bert_type = bert_type
         self.max_tokens = max_tokens
         self.vis_on = vis_on
-        self.text_swap_on = text_swap_on
-        self.text_swap_prob = text_swap_prob
-        self.text_sources = text_sources
         logging.getLogger(__name__).info(
             "Loading BERT tokenizer: {}...".format(self.bert_type)
         )
@@ -112,9 +105,6 @@ class RefCOCOMapper:
             "bert_type": cfg.REFERRING.BERT_TYPE,
             "max_tokens": cfg.REFERRING.MAX_TOKENS,
             "vis_on": cfg.MODEL.VIS_ON,
-            "text_swap_on": cfg.REFERRING.TEXT_SWAP_ON,
-            "text_swap_prob": cfg.REFERRING.TEXT_SWAP_PROB,
-            "text_sources": None,
         }
         return ret
 
@@ -126,19 +116,6 @@ class RefCOCOMapper:
                 labels[COCO_TO_SUPERCLASS[annotation["category_id"]]] = 1.0
         return tuple(labels)
 
-    @classmethod
-    def build_text_sources(cls, train_records):
-        text_sources = []
-        for record in train_records:
-            if record["empty"]:
-                continue
-            text_sources.append({
-                "image_id": record["image_id"],
-                "sentence": record["sentence"],
-                "text_category_labels": cls.build_text_category_labels(record),
-            })
-        return text_sources
-
     @staticmethod
     def _merge_masks(x):
         return x.sum(dim=0, keepdim=True).clamp(max=1)
@@ -147,16 +124,6 @@ class RefCOCOMapper:
         dataset_dict = copy.deepcopy(dataset_dict)  # it will be modified by code below
         text_category_labels = self.build_text_category_labels(dataset_dict)
         text_category_valid = not dataset_dict["empty"]
-
-        if self.is_train and self.text_swap_on and not dataset_dict["empty"] and random.random() < self.text_swap_prob:
-            source = random.choice(self.text_sources)
-            while source["image_id"] == dataset_dict["image_id"]:
-                source = random.choice(self.text_sources)
-            dataset_dict["sentence"] = source["sentence"]
-            dataset_dict["annotations"] = []
-            dataset_dict["empty"] = True
-            text_category_labels = source["text_category_labels"]
-            text_category_valid = True
 
         dataset_dict["text_category_labels"] = torch.tensor(text_category_labels, dtype=torch.float32)
         dataset_dict["text_category_valid"] = torch.tensor(text_category_valid, dtype=torch.bool)

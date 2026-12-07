@@ -1,6 +1,6 @@
 _BASE_: referring_R50.yaml
 MODEL:
-  VIS_ON: False
+  VIS_ON: True
   BACKBONE:
     NAME: "D2SwinTransformer"
   SWIN:

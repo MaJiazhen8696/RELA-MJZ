@@ -1,6 +1,7 @@
 import fvcore.nn.weight_init as weight_init
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from detectron2.config import configurable
 from detectron2.layers import Conv2d, Linear
@@ -46,6 +47,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         masked_attention: bool,
         text_visual_on: bool,
         text_visual_dim: int,
+        vis_on: bool,
     ):
         super().__init__()
 
@@ -53,6 +55,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.mask_classification = mask_classification
         self.masked_attention = masked_attention
         self.text_visual_on = text_visual_on
+        self.vis_on = vis_on
         self.num_heads = nheads
 
         # positional encoding
@@ -111,6 +114,17 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         self.decoder_norm = nn.ModuleList(
             [nn.LayerNorm(hidden_dim) for _ in range(self.num_feature_levels)]
         )
+        self.mask_cross_attn_layers = nn.ModuleList(
+            [
+                CrossAttentionLayer(
+                    d_model=hidden_dim,
+                    nhead=nheads,
+                    dropout=0.0,
+                    normalize_before=pre_norm,
+                )
+                for _ in range(self.num_feature_levels)
+            ]
+        ) if vis_on else None
 
         self.num_queries = num_queries
         self.query_content = nn.Embedding(num_queries, hidden_dim)
@@ -182,10 +196,11 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
         ret["masked_attention"] = cfg.MODEL.MASK_FORMER.MASKED_ATTENTION
         ret["text_visual_on"] = cfg.MODEL.MASK_FORMER.TEXT_VISUAL_ON
         ret["text_visual_dim"] = cfg.MODEL.SWIN.EMBED_DIM * 8
+        ret["vis_on"] = cfg.MODEL.VIS_ON
 
         return ret
 
-    def forward(self, x, mask_features, lang_feat, lang_mask, pure_visual):
+    def forward(self, x, mask_features, lang_feat, lang_mask, visual_feature, category_spatial_logits):
         src = []
         pos = []
         size_list = []
@@ -220,7 +235,7 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         if self.text_visual_on:
             src[0] = src[0] + self.text_visual(
-                proj_lang_feat, lang_mask, pure_visual, pos[0],
+                proj_lang_feat, lang_mask, visual_feature, pos[0],
             )
 
         ##################################################################################
@@ -248,6 +263,8 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
                     pos=pos[level_index], query_pos=query_pos,
                 )
 
+
+
                 query_content = self.query_self_attn_layers[decoder_round][level_index](
                     query_content,
                     query_pos=query_pos,
@@ -255,7 +272,33 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
                 query_content = self.ffn_layers[decoder_round][level_index](query_content)
 
-            query_masks_list.append( self.forward_mask_heads(query_content, src[level_index], size_list[level_index], level_index,) )
+
+
+
+
+
+
+            query_masks = self.forward_mask_heads(query_content, src[level_index], size_list[level_index], level_index)
+            query_masks_list.append(query_masks)
+
+            if self.vis_on:
+                spatial_logits = F.interpolate(
+                    category_spatial_logits.detach(),
+                    size=size_list[level_index],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+                joint_bias = query_masks.detach().sigmoid() * spatial_logits.sigmoid()
+                joint_bias = joint_bias.unsqueeze(1).expand(
+                    -1, self.num_heads, -1, -1, -1,
+                ).flatten(0, 1).flatten(2)
+                query_content, _ = self.mask_cross_attn_layers[level_index](
+                    query_content,
+                    src[level_index],
+                    memory_mask=joint_bias.to(query_content.dtype),
+                    pos=pos[level_index],
+                    query_pos=query_pos,
+                )
 
 
         ##################################################################################
@@ -280,9 +323,10 @@ class MultiScaleMaskedReferringDecoder(nn.Module):
 
         target_feat = self.target_proj(final_mask_embed)
         
-        top_indices = exist_logits.detach().topk(3, dim=-1).indices
+        top_logits, top_indices = exist_logits.detach().topk(3, dim=-1)
         top_feat = torch.gather( target_feat,1,top_indices.unsqueeze(-1).expand(-1, -1, target_feat.shape[-1]) )
-        query_feat = top_feat.mean(dim=1)
+        top_weights = top_logits.sigmoid().to(target_feat.dtype)
+        query_feat = (top_feat * top_weights.unsqueeze(-1)).mean(dim=1)
 
         text_weights = lang_mask.to(proj_lang_feat.dtype)
         text_feat = (proj_lang_feat * text_weights).sum(dim=1) / text_weights.sum(dim=1)

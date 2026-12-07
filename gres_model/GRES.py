@@ -141,12 +141,13 @@ class GRES(nn.Module):
         lang_mask = lang_mask.unsqueeze(dim=-1)  # (batch, N_l, 1)
 
         features = self.backbone(images.tensor, lang_feat, lang_mask)
-        outputs = self.sem_seg_head(features, lang_feat, lang_mask)
+        category_spatial_logits = self.category_spatial_head(features) if self.vis_on else None
+        outputs = self.sem_seg_head(features, lang_feat, lang_mask, category_spatial_logits)
 
         if self.training:
 
             if self.vis_on:
-                outputs["category_spatial_logits"] = self.category_spatial_head(features)
+                outputs["category_spatial_logits"] = category_spatial_logits
 
             targets = self.prepare_targets(batched_inputs, images, swapped, sources)
             losses = self.criterion(outputs, targets)
